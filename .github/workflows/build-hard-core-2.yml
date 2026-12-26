@@ -19,12 +19,12 @@ jobs:
           python3 --version
           brew install xcodegen zstd
           python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
-      - name: inputs (private release asset)
+      - name: inputs (private data repo release asset)
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
           mkdir -p "$RUNNER_TEMP/inputs"
-          gh release download inputs-v1 --repo "$GITHUB_REPOSITORY" --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
+          gh release download inputs-v1 --repo kin137069-lgtm/hard-core-2-data --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
           tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
           ls -la "$RUNNER_TEMP/inputs"
           test ! -e "$RUNNER_TEMP/inputs/romfs.img"
@@ -70,13 +70,20 @@ jobs:
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
-      - name: upload
+      - name: upload IPA to private data repo only
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          gh release create ipa-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 IPA v1" --notes "Private test IPA. No romfs inside." 2>/dev/null || true
+          gh release upload ipa-v1 "$RUNNER_TEMP/out/hard-core-2.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          ls -la "$RUNNER_TEMP/out"
+      - name: upload logs (public artifact, logs only)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hard-core-2
+          name: hard-core-2-logs
           path: |
-            ${{ runner.temp }}/out/hard-core-2.ipa
             ${{ runner.temp }}/dmsh.log
             ${{ runner.temp }}/build_ipa.log
             ${{ runner.temp }}/work/legacy-resource-audit.json
