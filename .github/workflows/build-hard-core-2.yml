@@ -1,0 +1,83 @@
+name: build hard core 2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      GAME: 01004AB00A260000
+      CLASSIC: b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          xcodebuild -version
+          python3 --version
+          brew install xcodegen zstd
+          python3 -m pip install --break-system-packages fonttools || python3 -m pip install fonttools
+      - name: inputs (private release asset)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/inputs"
+          gh release download inputs-v1 --repo "$GITHUB_REPOSITORY" --pattern inputs.tar.gz --dir "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/inputs.tar.gz" -C "$RUNNER_TEMP/inputs"
+          ls -la "$RUNNER_TEMP/inputs"
+          test ! -e "$RUNNER_TEMP/inputs/romfs.img"
+      - name: classic engine export
+        run: |
+          git remote add classic https://github.com/widmonstertony/nxnative.git
+          git fetch --depth 1 classic "$CLASSIC"
+          ENGINE=$(python3 -c "import sys; sys.path.insert(0,'scripts'); from build_tonton_ios import classic_engine; from pathlib import Path; print(classic_engine(Path('$RUNNER_TEMP/engines')))")
+          echo "ENGINE=$ENGINE" >> "$GITHUB_ENV"
+          echo "engine: $ENGINE"
+          grep DMSH_CHAIN "$ENGINE/dm/gfx/nvn/dmsh_chain.h"
+      - name: stage profile tables
+        run: |
+          GD="$ENGINE/dm/games/$GAME"
+          cp "$RUNNER_TEMP/inputs/split/shader_map.tsv" "$RUNNER_TEMP/inputs/split/shader_facts.tsv" \
+             "$RUNNER_TEMP/inputs/split/shader_pairs.tsv" "$RUNNER_TEMP/inputs/split/pso_pairs.tsv" \
+             "$RUNNER_TEMP/inputs/split/geo_pairs.tsv" "$GD/"
+          wc -l "$GD/shader_map.tsv"
+      - name: classic shader build (3099)
+        run: |
+          mkdir -p "$RUNNER_TEMP/work/build/ios"
+          cd "$ENGINE"
+          DM_GAME="$GAME" IOSOUT="$RUNNER_TEMP/work/build/ios/dmsh_b" DMSH_TARGETS=ios J=3 \
+            python3 dm/gfx/tools/dmsh_build.py "$RUNNER_TEMP/inputs/shader-pkg" "$RUNNER_TEMP/work/mac" \
+            > "$RUNNER_TEMP/dmsh.log" 2>&1 || { tail -60 "$RUNNER_TEMP/dmsh.log"; exit 1; }
+          tail -20 "$RUNNER_TEMP/dmsh.log"
+          ls "$RUNNER_TEMP/work/build/ios/dmsh_b" 
+          ls "$RUNNER_TEMP/work/build/ios/dmsh_b/b-c6c6ac82aed1" | wc -l
+          cat "$RUNNER_TEMP/work/build/ios/dmsh_b/b-c6c6ac82aed1/inputs.tsv" || true
+      - name: build slim IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cd "$ENGINE/dm/ios"
+          GAME="$GAME" W="$RUNNER_TEMP/work" \
+          PATCHED="$RUNNER_TEMP/inputs/patched" \
+          ROMFS="$RUNNER_TEMP/inputs/shader-romfs" \
+          MSL_IOS="$RUNNER_TEMP/work/build/ios/dmsh_b" \
+          AOC= DM_IOS_RENDERER=legacy DM_IOS_DEPLOYMENT_TARGET=16.1 DM_LEGACY_TARGET=a10x \
+          DM_COPY_ROMFS=NO DM_DISPLAY_NAME="hard core 2" DM_APP_VERSION=1.0.3 \
+          DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
+          DM_SHOW_FPS=1 \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2.ipa" \
+            > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
+          tail -30 "$RUNNER_TEMP/build_ipa.log"
+          ls -la "$RUNNER_TEMP/out"
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hard-core-2
+          path: |
+            ${{ runner.temp }}/out/hard-core-2.ipa
+            ${{ runner.temp }}/dmsh.log
+            ${{ runner.temp }}/build_ipa.log
+            ${{ runner.temp }}/work/legacy-resource-audit.json
+          if-no-files-found: warn

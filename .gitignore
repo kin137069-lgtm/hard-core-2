@@ -1,0 +1,34 @@
+# Build outputs (Xcode derived data, produced by the scripts under dm/ios)
+/build/
+.iosdd/
+.iosdd_mac/
+.iosdd_*/
+.DS_Store
+__pycache__/
+# Generated per-build shader tables (shader_split.py, c1_guard.py, cb_extent.py; built in <id>_build/profile/<id>/), not committed
+dm/games/*/shader_map.tsv
+dm/games/*/shader_map.tsv.conflicts.tsv
+dm/games/*/shader_facts.tsv
+dm/games/*/shader_pairs.tsv
+dm/games/*/pso_pairs.tsv
+dm/games/*/geo_pairs.tsv
+dm/games/*/mesh_pairs.tsv
+dm/games/*/bf_want.tsv
+dm/games/*/c1_full.tsv
+dm/games/*/cb_extent.tsv
+
+# Optical-flow GPU regression executables
+dm/gfx/tests/t_framegen
+dm/gfx/tests/t_framegen_present
+dm/gfx/tests/t_framegen*.dSYM/
+/dm/gfx/tests/t_legacy_pipeline
+/dm/gfx/tests/t_legacy_pipeline.dSYM/
+
+/dm/gfx/tests/t_legacy_initial_content
+/dm/gfx/tests/t_legacy_initial_content.dSYM/
+# coverage.py data and its JSON report (pyproject.toml, [tool.coverage.run])
+.coverage
+.coverage.*
+/coverage.json
+# Switch keys: never commit
+*.keys
