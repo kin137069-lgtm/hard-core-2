@@ -265,7 +265,7 @@ static void dm_bake_run(void) {
     // Phase 1: every shader function. Vertex + cover pixel shaders are kept
     // (bake-local) for phase 2; the rest are released as soon as validated.
     {
-        _Atomic NSUInteger next = 0;
+        __block _Atomic NSUInteger next = 0;
         dispatch_group_t g = dispatch_group_create();
         for (int w = 0; w < workers; w++)
             dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -304,7 +304,7 @@ static void dm_bake_run(void) {
     // entries, canonical base state), captured by the binary archive.
     {
         NSMutableDictionary *fnz = [NSMutableDictionary dictionary];
-        _Atomic NSUInteger next = 0;
+        __block _Atomic NSUInteger next = 0;
         NSUInteger jobs = pairs.count * 2;
         dispatch_group_t g = dispatch_group_create();
         for (int w = 0; w < workers; w++)
