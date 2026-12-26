@@ -13,6 +13,9 @@ jobs:
       CLASSIC: b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
       - name: tools
         run: |
           xcodebuild -version
