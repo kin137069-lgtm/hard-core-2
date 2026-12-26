@@ -32,7 +32,7 @@ jobs:
         run: |
           git remote add classic https://github.com/widmonstertony/nxnative.git
           git fetch --depth 1 classic "$CLASSIC"
-          ENGINE=$(python3 -c "import sys; sys.path.insert(0,'scripts'); from build_tonton_ios import classic_engine; from pathlib import Path; print(classic_engine(Path('$RUNNER_TEMP/engines')))")
+          ENGINE=$(python3 -c "import sys; sys.path.insert(0,'scripts'); from build_tonton_ios import classic_engine; from pathlib import Path; print(classic_engine(Path('$RUNNER_TEMP/engines')))" | tail -n 1)
           echo "ENGINE=$ENGINE" >> "$GITHUB_ENV"
           echo "engine: $ENGINE"
           grep DMSH_CHAIN "$ENGINE/dm/gfx/nvn/dmsh_chain.h"
