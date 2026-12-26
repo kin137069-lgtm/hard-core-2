@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 8
+OVERLAY_VERSION = 9
 
 
 def say(message):
@@ -107,6 +107,75 @@ def classic_engine(cache):
                     'pd.depthAttachment.clearDepth = pd.depthAttachment.texture.pixelFormat == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(R.cd) : R.cd;')
             replace(legacy_renderer, 'rp.depthAttachment.clearDepth = c->c.f[0];',
                     'rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];')
+
+            # First-launch whole-set native Metal bake (dm_bake.inc): every
+            # shader function + every derivable pipeline descriptor built
+            # behind the frontend prepare gate before the guest boots,
+            # captured by the binary archive, then released (not resident).
+            # DM_BAKE=0 restores the old warm/on-demand path exactly.
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_bake.inc',
+                            engine / 'dm/gfx/nvn/dm_bake.inc')
+            additions.append(engine / 'dm/gfx/nvn/dm_bake.inc')
+            replace(legacy_renderer, '#include "nvn_prepare.h"\n',
+                    '#include "nvn_prepare.h"\n'
+                    'int dm_bake_enabled(void);\n'
+                    'static void dm_bake_arm(void);\n'
+                    'static void dm_bake_run(void);\n'
+                    'static void dm_bake_warm_drain(void);\n'
+                    'static void dm_bake_ram_log(unsigned long long frame);\n')
+            replace(legacy_renderer,
+                    'static void warm_worker(NSArray<NSString *> *paths) {',
+                    '#include "dm_bake.inc"\n'
+                    'static void warm_worker(NSArray<NSString *> *paths) {')
+            replace(legacy_renderer,
+                    'atomic_store(&g_prepare_total, (uint32_t)rows.count);',
+                    'atomic_fetch_add(&g_prepare_total, (uint32_t)rows.count);')
+            replace(legacy_renderer,
+                    'if (!rows.count) atomic_fetch_add(&g_prepare_failed, 1);',
+                    'if (!rows.count && !dm_bake_enabled()) atomic_fetch_add(&g_prepare_failed, 1);')
+            replace(legacy_renderer,
+                    'if (atomic_load(&g_prepare_frontend) && done % 64 == 0) warm_claim();',
+                    'if (atomic_load(&g_prepare_frontend) && done % 64 == 0) dm_bake_warm_drain();')
+            replace(legacy_renderer,
+                    'mtl_init(); shmap_load(); // warm_start runs synchronously on this worker.\n            warm_claim();',
+                    'mtl_init(); dm_bake_arm(); shmap_load(); // warm_start runs synchronously on this worker.\n'
+                    '            dm_bake_run();\n'
+                    '            dm_bake_warm_drain();')
+            replace(legacy_renderer,
+                    '    tex_format_stat();\n    if (g_allocprof > 0) {',
+                    '    tex_format_stat();\n    dm_bake_ram_log(frame);\n    if (g_allocprof > 0) {')
+            # iOS front end: hold the guest boot behind the bake gate with
+            # the existing front_progress screen (title carries the
+            # failed/skipped counts; the bar carries done/total).
+            replace('dm/ios/Sources/front_ios.m',
+                    'void front_ios_boot(void);\nint front_ios_boot_ok(void);',
+                    'void front_ios_boot(void);\nint front_ios_boot_ok(void);\n'
+                    'int dm_bake_enabled(void);\n'
+                    'void dm_bake_gate_start(void);\n'
+                    'int dm_bake_gate_poll(uint32_t *, uint32_t *, uint32_t *, uint32_t *);\n'
+                    'static void dm_bake_gate_then_boot(void) {\n'
+                    '    if (!dm_bake_enabled()) { front_ios_boot(); return; }\n'
+                    '    dm_bake_gate_start();\n'
+                    '    __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {\n'
+                    '        uint32_t total = 0, done = 0, failed = 0, skipped = 0;\n'
+                    '        int state = dm_bake_gate_poll(&total, &done, &failed, &skipped);\n'
+                    '        if (state >= 4) {   // NVN_PREP_READY / PARTIAL / FAILED\n'
+                    '            [t invalidate]; timer = nil;\n'
+                    '            front_progress(NULL, (long)done, (long)total);\n'
+                    '            NSLog(@"[bake] gate open state=%d total=%u done=%u failed=%u skipped=%u", state, total, done, failed, skipped);\n'
+                    '            front_ios_boot();\n'
+                    '            return;\n'
+                    '        }\n'
+                    '        char title[128];\n'
+                    '        snprintf(title, sizeof title, "Building shaders (failed %u, skipped %u)", failed, skipped);\n'
+                    '        front_progress(title, (long)done, (long)(total ? total : 1));\n'
+                    '    }];\n'
+                    '    (void)timer;\n'
+                    '}')
+            replace('dm/ios/Sources/front_ios.m',
+                    '    tv_attach();   // a TV connected while the launcher showed\n    front_ios_boot();',
+                    '    tv_attach();   // a TV connected while the launcher showed\n'
+                    '    dm_bake_gate_then_boot();   // bake gate: guest/menu held until the whole set is built or failures are reported')
 
             pairs = (
                 ('dm/gfx/tools/dmsh_legacy_atomic.py', 'dm/gfx/tools/dmsh_legacy_atomic.py'),
