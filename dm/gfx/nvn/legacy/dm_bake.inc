@@ -109,7 +109,7 @@ static NSString *dm_bake_digest(NSData *data) {
 static NSString *dm_bake_identity(NSString *pairs_path) {
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSString *raw = [NSString stringWithFormat:@"bake-v1\t%s\t%s\t%llu\t%s\t%@\t%@",
+    NSString *raw = [NSString stringWithFormat:@"bake-v2\t%s\t%s\t%llu\t%s\t%@\t%@",
         DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
@@ -122,6 +122,8 @@ typedef struct {
     NSFileHandle *file;
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
+    _Atomic uint32_t sh_ok, sh_fail, sh_skip, can_ok, can_fail, can_skip;
+    _Atomic uint32_t fail_logged;
     uint32_t since_sync;
     uint64_t t0;
 } dm_bake_ctx;
@@ -130,9 +132,16 @@ typedef struct {
 // shared prepare counters the progress screen reads, periodic RAM/flush.
 static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString *why) {
     // result: 0 built, 1 failed, 2 skipped (checkpoint-verified)
-    if (result == 0) { atomic_fetch_add(&c->built, 1); }
-    else if (result == 1) { atomic_fetch_add(&c->failed, 1); atomic_fetch_add(&g_prepare_failed, 1); }
-    else { atomic_fetch_add(&c->skipped, 1); atomic_fetch_add(&g_prepare_skipped, 1); }
+    int canonical = [item hasPrefix:@"P:"];
+    if (result == 0) { atomic_fetch_add(&c->built, 1);
+        atomic_fetch_add(canonical ? &c->can_ok : &c->sh_ok, 1); }
+    else if (result == 1) { atomic_fetch_add(&c->failed, 1); atomic_fetch_add(&g_prepare_failed, 1);
+        atomic_fetch_add(canonical ? &c->can_fail : &c->sh_fail, 1);
+        if (atomic_fetch_add(&c->fail_logged, 1) < 8)
+            MLOG("[bake] first-failure %s: %s", item.UTF8String,
+                 (why ?: @"unknown").UTF8String); }
+    else { atomic_fetch_add(&c->skipped, 1); atomic_fetch_add(&g_prepare_skipped, 1);
+        atomic_fetch_add(canonical ? &c->can_skip : &c->sh_skip, 1); }
     uint32_t done = atomic_fetch_add(&g_prepare_done, 1) + 1;
     uint32_t fin = atomic_fetch_add(&c->finished, 1) + 1;
     if (result != 2 && c->file) {
@@ -227,9 +236,9 @@ static void dm_bake_run(void) {
          "recorded exact rows bake through the warm list)", (unsigned long)keys.count,
          (unsigned long)pairs.count, total);
 
-    dm_bake_ctx ctx; memset(&ctx, 0, sizeof ctx);
-    ctx.done_ok = [NSMutableSet set]; ctx.done_fail = [NSMutableSet set];
-    pthread_mutex_init(&ctx.mu, NULL); ctx.t0 = t0;
+    dm_bake_ctx *ctxp = calloc(1, sizeof *ctxp);
+    ctxp->done_ok = [NSMutableSet set]; ctxp->done_fail = [NSMutableSet set];
+    pthread_mutex_init(&ctxp->mu, NULL); ctxp->t0 = t0;
     NSString *identity = dm_bake_identity(pairs_path);
     NSString *path = dm_bake_checkpoint_path();
     if (path) {
@@ -239,21 +248,21 @@ static void dm_bake_run(void) {
         if (lines.count && [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
             for (NSString *line in lines) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-                if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [ctx.done_ok addObject:c[1]];
-                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"]) [ctx.done_fail addObject:c[1]];
+                if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [ctxp->done_ok addObject:c[1]];
+                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"]) [ctxp->done_fail addObject:c[1]];
             }
             MLOG("[bake] checkpoint resume: %lu ok + %lu failed already recorded for this identity",
-                 (unsigned long)ctx.done_ok.count, (unsigned long)ctx.done_fail.count);
-            ctx.file = [NSFileHandle fileHandleForUpdatingAtPath:path];
-            [ctx.file seekToEndOfFile];
+                 (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count);
+            ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
+            [ctxp->file seekToEndOfFile];
         } else {
             if (old.length) MLOG("[bake] checkpoint identity changed (device/OS/chain/tables): rebuilding the set");
             [[NSString stringWithFormat:@"# identity\t%@\n", identity]
                 writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            ctx.file = [NSFileHandle fileHandleForUpdatingAtPath:path];
-            [ctx.file seekToEndOfFile];
+            ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
+            [ctxp->file seekToEndOfFile];
         }
-        if (!ctx.file) MLOG("[RED] [bake] checkpoint unavailable at %s: bake runs but cannot resume", path.UTF8String);
+        if (!ctxp->file) MLOG("[RED] [bake] checkpoint unavailable at %s: bake runs but cannot resume", path.UTF8String);
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
     int workers = dm_bake_workers();
@@ -276,33 +285,34 @@ static void dm_bake_run(void) {
                     @autoreleasepool {
                         NSString *key = keys[i];
                         NSString *item = [@"S:" stringByAppendingString:key];
-                        int recorded = dm_bake_checkpointed(&ctx, item);
-                        if (recorded) { dm_bake_finish(&ctx, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
+                        int recorded = dm_bake_checkpointed(ctxp, item);
+                        if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
                         int stage = stage_of(g_shmap[key]);
                         NvShader *sh = stage >= 0
                             ? shader_load([key stringByAppendingString:@"_b"], stage) : nil;
                         if (!sh || !sh->fn) {
-                            dm_bake_finish(&ctx, item, 1,
+                            dm_bake_finish(ctxp, item, 1,
                                 [NSString stringWithFormat:@"shader_load stage=%d", stage]);
                             continue;
                         }
                         if (stage == 0 || [cover_fs containsObject:key]) {
                             pthread_mutex_lock(&keep_mu); keep[key] = sh; pthread_mutex_unlock(&keep_mu);
                         }
-                        dm_bake_finish(&ctx, item, 0, nil);
+                        dm_bake_finish(ctxp, item, 0, nil);
                     }
                 }
             });
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
     }
-    MLOG("[bake] shader phase done: built=%u failed=%u skipped=%u kept-for-pipelines=%lu %.1fs",
-         atomic_load(&ctx.built), atomic_load(&ctx.failed), atomic_load(&ctx.skipped),
+    MLOG("[bake] shader phase done: loaded=%u failed=%u skipped=%u kept-for-pipelines=%lu %.1fs",
+         atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_fail), atomic_load(&ctxp->sh_skip),
          (unsigned long)keep.count, (bp_now() - t0) / 1e9);
     dm_bake_ram("after-shaders", 0);
 
     // Phase 2: every derivable pipeline descriptor (pairs x both depth
     // entries, canonical base state), captured by the binary archive.
     {
+        g_pso_quiet = 1;   // canonical failures: counted, first 8 reasons logged
         NSMutableDictionary *fnz = [NSMutableDictionary dictionary];
         __block _Atomic NSUInteger next = 0;
         NSUInteger jobs = pairs.count * 2;
@@ -318,8 +328,8 @@ static void dm_bake_run(void) {
                         int depth_z = (int)(i % 2);
                         NSString *item = [NSString stringWithFormat:@"P:%@:%@:%d",
                                           pair[0], pair[1], depth_z];
-                        int recorded = dm_bake_checkpointed(&ctx, item);
-                        if (recorded) { dm_bake_finish(&ctx, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
+                        int recorded = dm_bake_checkpointed(ctxp, item);
+                        if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
                         pthread_mutex_lock(&keep_mu);
                         NvShader *vs = keep[pair[0]], *fs = keep[pair[1]];
                         pthread_mutex_unlock(&keep_mu);
@@ -327,7 +337,7 @@ static void dm_bake_run(void) {
                         // so load just these two on demand.
                         if (!vs) vs = shader_load([pair[0] stringByAppendingString:@"_b"], 0);
                         if (!fs) fs = shader_load([pair[1] stringByAppendingString:@"_b"], 1);
-                        if (!vs || !fs) { dm_bake_finish(&ctx, item, 1, @"pair shader load"); continue; }
+                        if (!vs || !fs) { dm_bake_finish(ctxp, item, 1, @"pair shader load"); continue; }
                         pthread_mutex_lock(&keep_mu);
                         if (!keep[pair[0]]) keep[pair[0]] = vs;
                         if (!keep[pair[1]]) keep[pair[1]] = fs;
@@ -337,17 +347,47 @@ static void dm_bake_run(void) {
                         k.cfmt[0] = MTLPixelFormatRGBA16Float;
                         k.dfmt = k.sfmt = MTLPixelFormatDepth32Float_Stencil8;
                         k.samples = 1; k.chmask = 0xf;
-                        MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-                        if (d && depth_z) {
-                            id<MTLFunction> fz = dm_bake_fn_z(pair[0], fnz, &keep_mu);
-                            if (fz) d.vertexFunction = fz; else d = nil;
-                        }
+                        // Through pso_build, the same path a real draw
+                        // takes: it applies the non-point vertex variant
+                        // (point_size beside triangle topology) and the
+                        // primitive_id fallback. Calling pso_desc +
+                        // the archive directly rejected all 1,564
+                        // canonical pipelines on device (2026-12-27 log:
+                        // misses=1564 added=0, gate failed=1564).
                         NSError *e = nil;
-                        id<MTLRenderPipelineState> ps = d
-                            ? nvn_cached_render_specialized(g_dev, d,
-                                  vs->specialized || fs->specialized, &e) : nil;
-                        if (ps) dm_bake_finish(&ctx, item, 0, nil);
-                        else dm_bake_finish(&ctx, item, 1,
+                        id<MTLRenderPipelineState> ps = nil;
+                        if (!depth_z) {
+                            ps = pso_build(&k, vs, fs, nil, 0,
+                                           vs->specialized || fs->specialized, &e);
+                        } else {
+                            MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
+                            id<MTLFunction> fz = d ? dm_bake_fn_z(pair[0], fnz, &keep_mu) : nil;
+                            if (d && fz) {
+                                d.vertexFunction = fz;
+                                ps = nvn_cached_render_specialized(g_dev, d,
+                                         vs->specialized || fs->specialized, &e);
+                                if (!ps && [e.localizedDescription containsString:@"point size"]) {
+                                    // Non-point variant of entry_z from
+                                    // the same compiled source library.
+                                    NSError *ve = nil;
+                                    if (nonpoint_vertex(vs, &ve) && vs->nonpoint_lib) {
+                                        NSData *jd = nvn_shader_data(g_msl_dir,
+                                            [NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, pair[0]]);
+                                        NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+                                        id<MTLFunction> nz = j[@"entry_z"]
+                                            ? [vs->nonpoint_lib newFunctionWithName:j[@"entry_z"]] : nil;
+                                        if (nz) {
+                                            d.vertexFunction = nz;
+                                            ps = nvn_cached_render_specialized(g_dev, d,
+                                                     vs->specialized || fs->specialized, &e);
+                                        }
+                                    }
+                                }
+                            } else if (!e) e = [NSError errorWithDomain:@"DMBake" code:1
+                                userInfo:@{NSLocalizedDescriptionKey: @"entry_z unavailable"}];
+                        }
+                        if (ps) dm_bake_finish(ctxp, item, 0, nil);
+                        else dm_bake_finish(ctxp, item, 1,
                                  e.localizedDescription ?: @"descriptor rejected");
                         // ps released with the pool: archive keeps the binary,
                         // RAM does not keep the pipeline.
@@ -355,6 +395,7 @@ static void dm_bake_run(void) {
                 }
             });
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+        g_pso_quiet = 0;
         [fnz removeAllObjects];
     }
 
@@ -362,15 +403,17 @@ static void dm_bake_run(void) {
     unsigned long kept = (unsigned long)keep.count;
     [keep removeAllObjects];
     nvn_cache_flush();
-    if (ctx.file) {
-        @try { [ctx.file synchronizeFile]; [ctx.file closeFile]; } @catch (NSException *e) {}
+    if (ctxp->file) {
+        @try { [ctxp->file synchronizeFile]; [ctxp->file closeFile]; } @catch (NSException *e) {}
     }
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
-    MLOG("[bake] done total=%u built=%u failed=%u skipped=%u (checkpoint/archive) "
+    MLOG("[bake] done total=%u shaders ok=%u failed=%u skipped=%u "
+         "canonical ok=%u failed=%u skipped=%u (checkpoint/archive) "
          "released %lu bake shaders, resident shader cache=%lu c1_alloc=%lluMB "
          "archive hits=%llu misses=%llu added=%llu saved=%llu %.1fs",
-         total, atomic_load(&ctx.built), atomic_load(&ctx.failed),
-         atomic_load(&ctx.skipped), kept,
+         total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_fail),
+         atomic_load(&ctxp->sh_skip), atomic_load(&ctxp->can_ok),
+         atomic_load(&ctxp->can_fail), atomic_load(&ctxp->can_skip), kept,
          (unsigned long)(g_shcache ? g_shcache.count : 0),
          (unsigned long long)(g_c1_alloc_bytes >> 20),
          cs.hits, cs.misses, cs.added, cs.saved, (bp_now() - t0) / 1e9);

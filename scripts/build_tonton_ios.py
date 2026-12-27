@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 9
+OVERLAY_VERSION = 10
 
 
 def say(message):
@@ -176,6 +176,342 @@ def classic_engine(cache):
                     '    tv_attach();   // a TV connected while the launcher showed\n    front_ios_boot();',
                     '    tv_attach();   // a TV connected while the launcher showed\n'
                     '    dm_bake_gate_then_boot();   // bake gate: guest/menu held until the whole set is built or failures are reported')
+
+
+            # ---- hard core 2: phone controls, advanced logs, black-scene
+            # fixes, 60 fps, English pre-settings (2026-12-27, Hamza order).
+            # Controls: dm_ds_touch.inc inside DmGamepad (DM_DS_TOUCH=0 =
+            # stock pad exactly). Logs: dm_ds_log.inc ([ds] per 300
+            # frames, [ds-spike] 1/s, [ds-black]; DM_DS_LOG=0 off).
+            # Black: profile render_cond on (conditional clears were
+            # drawn anyway; same mechanism that blacked TotK/ACNH scenes
+            # in the profile README) + primitive_id-free fragment entry
+            # main0_p retried only when Metal rejects [[primitive_id]]
+            # (A13; the failing pass is one fullscreen primitive writing
+            # a 320x180 image, so primitive_id is identically 0 there).
+            # 60 fps: runtime re-apply of the two proven profile cuts
+            # (patches.py) in hle_fpslock, build-id gated, words verified,
+            # DM_DS_FPS=30 restores the original 30 fps words.
+            def replace_all(rel, old, new):
+                dst = engine / rel
+                body = dst.read_text()
+                if old not in body:
+                    raise ValueError(f'Classic engine overlay moved: {rel}: {old[:60]}')
+                dst.write_text(body.replace(old, new))
+                if dst not in additions: additions.append(dst)
+            for src_rel, dst_rel in (
+                    ('dm/ios/Sources/dm_ds_touch.inc', 'dm/ios/Sources/dm_ds_touch.inc'),
+                    ('dm/gfx/nvn/legacy/dm_ds_log.inc', 'dm/gfx/nvn/dm_ds_log.inc')):
+                shutil.copyfile(REPO / src_rel, engine / dst_rel)
+                additions.append(engine / dst_rel)
+            pad = 'dm/ios/Sources/DmGamepad.m'
+            replace(pad, '@implementation DmGamepad {',
+                    '@interface DmGamepad (DsTouch)\n'
+                    '- (CGRect)corner; - (CGRect)safe; - (CGFloat)u;\n'
+                    '- (BOOL)dsEnabled; - (void)dsLayout; - (void)dsRefresh; - (void)dsApplyLayout;\n'
+                    '- (void)dsTick; - (void)dsResetState;\n'
+                    '- (void)dsTouchesBegan:(NSSet<UITouch *> *)ts;\n'
+                    '- (void)dsTouchesMoved:(NSSet<UITouch *> *)ts;\n'
+                    '- (void)dsEndTouches:(NSSet<UITouch *> *)ts;\n'
+                    '@end\n'
+                    'static CGFloat dist(CGPoint a, CGPoint b);\n'
+                    '@implementation DmGamepad {')
+            replace(pad, '- (void)applyLayout {   // show / hide the controls for the current layout',
+                    '#include "dm_ds_touch.inc"\n'
+                    '- (void)applyLayout {   // show / hide the controls for the current layout\n'
+                    '    if ([self dsEnabled]) { [self dsApplyLayout]; return; }')
+            replace(pad, '- (void)layoutSubviews {\n    [super layoutSubviews];',
+                    '- (void)layoutSubviews {\n    [super layoutSubviews];\n'
+                    '    if ([self dsEnabled]) { [self dsLayout]; return; }')
+            replace(pad, '- (void)refresh {   // pressed state',
+                    '- (void)refresh { if ([self dsEnabled]) { [self dsRefresh]; return; }   // pressed state')
+            replace(pad, '- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {',
+                    '- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n'
+                    '    if ([self dsEnabled] && !_padOff) { [self dsTouchesBegan:ts]; return; }')
+            replace(pad, '- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {',
+                    '- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n'
+                    '    if ([self dsEnabled] && !_padOff) { [self dsTouchesMoved:ts]; return; }')
+            replace(pad, '- (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {',
+                    '- (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {\n'
+                    '    if ([self dsEnabled]) { [self dsEndTouches:ts]; return; }')
+            replace(pad, '- (void)reset { _hoverValid = NO;',
+                    '- (void)reset { [self dsResetState]; _hoverValid = NO;')
+            replace(pad, '[weakSelf updateSkillFaceLayout];   // the main run loop owns geometry and touch routing together',
+                    '[weakSelf updateSkillFaceLayout]; [weakSelf dsTick];   // the main run loop owns geometry and touch routing together')
+            # Renderer: [ds] logs + conditional-render counters + black notes
+            replace(legacy_renderer,
+                    'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
+                    '#include "dm_ds_log.inc"\n'
+                    'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); dm_ds_log_frame(f); }')
+            replace(legacy_renderer,
+                    'void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {',
+                    'void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {\n'
+                    '    dm_ds_log_stat(frame, rss_mb);   // [ds] per-300-frames line (DM_DS_LOG=0 off)')
+            replace(legacy_renderer,
+                    '                    g_rc_skip = would_skip && !rc_always_draw();\n'
+                    '                    PD("E %llu render enable %d", g_stat_pass, rc->mode == 2);',
+                    '                    g_rc_skip = would_skip && !rc_always_draw();\n'
+                    '                    dm_ds_cond_note(would_skip, 1);\n'
+                    '                    PD("E %llu render enable %d", g_stat_pass, rc->mode == 2);')
+            replace(legacy_renderer,
+                    '                    g_rc_skip = would_skip && !rc_always_draw();\n'
+                    '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,',
+                    '                    g_rc_skip = would_skip && !rc_always_draw();\n'
+                    '                    dm_ds_cond_note(would_skip, known);\n'
+                    '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,')
+            # primitive_id fallback entry (main0_p, built by dmsh_build below)
+            replace(legacy_renderer,
+                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u;',
+                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u, fn_p;')
+            replace(legacy_renderer,
+                    '        if (j[@"entry_u"]) {',
+                    '        if (j[@"entry_p"]) o->fn_p = [lib newFunctionWithName:j[@"entry_p"]];\n'
+                    '        if (j[@"entry_u"]) {')
+            replace(legacy_renderer,
+                    'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {',
+                    'static int g_pso_quiet;   // bake canonical phase: failures counted + first 8 logged there, not one RED line each\n'
+                    'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {')
+            replace(legacy_renderer,
+                    '    if (!ps) MLOG("[RED] Pipeline descriptor rejected',
+                    '    if (!ps && fs && fs->fn_p && d.fragmentFunction != fs->fn_p &&\n'
+                    '        [why containsString:@"primitive_id"]) {\n'
+                    '        // A13 rejects [[primitive_id]] in a fragment function. The\n'
+                    '        // translator also builds main0_p with primitive_id := 0,\n'
+                    '        // exact for a single-primitive (fullscreen) pass; retry\n'
+                    '        // only on this rejection, never as the default entry.\n'
+                    '        d.fragmentFunction = fs->fn_p;\n'
+                    '        NSError *retry = nil;\n'
+                    '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);\n'
+                    '        if (ps) MLOG("[ds-black] primitive_id fallback main0_p built vs=%s fs=%s topology=%u formats=%lu/%lu/%lu",\n'
+                    '                     vs->key, fs->key, k->topology,\n'
+                    '                     (unsigned long)d.colorAttachments[0].pixelFormat,\n'
+                    '                     (unsigned long)d.depthAttachmentPixelFormat,\n'
+                    '                     (unsigned long)d.stencilAttachmentPixelFormat);\n'
+                    '        else if (error) *error = retry ?: *error;\n'
+                    '    }\n'
+                    '    if (!ps && !g_pso_quiet) MLOG("[RED] Pipeline descriptor rejected')
+            replace(legacy_renderer,
+                    '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null);',
+                    '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String);\n'
+                    '        dm_ds_black_note("pipeline", e.localizedDescription.UTF8String);\n'
+                    '        MLOG("[ds-black] pass=%llu target=%ux%u fmt=%u topology=%u vs=%s fs=%s exposure=unknown(not host state) cond_skip=%llu cond_draw=%llu", (unsigned long long)g_pass.serial, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, k.cfmt[0], k.topology, vs->key, fs ? fs->key : "-", (unsigned long long)ds_cond_skip, (unsigned long long)ds_cond_draw);\n'
+                    '        hm_put_id(&g_pso_fail, &k, NSNull.null);')
+            # Conditional rendering for this title (profile key, see
+            # dm/games/README.md render_cond: without it conditional
+            # clears all run and the 3D scene can come out black).
+            replace('dm/games/01004AB00A260000/game.tsv', 'pad_layout\tfull\n',
+                    'pad_layout\tfull\nrender_cond\ton\n')
+            # 60 fps runtime cuts (proven profile patches, env toggle)
+            replace('dm/host/hle_fpslock.c',
+                    'void dm_fps_lock_tick(void) {\n    witcher_fps_tick();',
+                    'static void ds_fps_tick(void) {\n'
+                    '    // Dark Souls Remastered 1.0.3 (build df3766a2...): re-apply\n'
+                    '    // the two proven 60 fps cuts from the game profile\n'
+                    '    // (patches.py) at runtime, because the shipped inputs carry\n'
+                    '    // the original 30 fps words. Limiter constant main+0x706fa4\n'
+                    '    // mov w1,#30 -> #60; fixed step load main+0x667904\n'
+                    '    // 1/30 -> 1/60. DM_DS_FPS=30 restores the original words.\n'
+                    '    // Words are verified before any write; another build or an\n'
+                    '    // unexpected word leaves timing untouched.\n'
+                    '    static int state, target; static uint8_t *ds_base;\n'
+                    '    if (state < 0) return;\n'
+                    '    if (!state) {\n'
+                    '        state = -1;\n'
+                    '        for (int i = 0; i < g_nmod; i++)\n'
+                    '            if (!strcmp(g_mod[i].name, "main") &&\n'
+                    '                !strcmp(g_mod[i].build_id, "df3766a2bb651a3e822828abf10b6f7b"))\n'
+                    '                ds_base = g_mod[i].base;\n'
+                    '        if (!ds_base) return;\n'
+                    '        const char *e = getenv("DM_DS_FPS");\n'
+                    '        target = e ? atoi(e) : 60;\n'
+                    '        if (target != 30 && target != 60) {\n'
+                    '            LOG("[RED] DM_DS_FPS=%s: must be 30 or 60; leaving frame timing", e);\n'
+                    '            return;\n'
+                    '        }\n'
+                    '        state = 1;\n'
+                    '    }\n'
+                    '    static const struct { uint32_t off, orig, cut; } cuts[2] = {\n'
+                    '        {0x706fa4, 0x321f0fe1u, 0x52800781u},\n'
+                    '        {0x667904, 0xbd46ed08u, 0xbd483508u}};\n'
+                    '    uint32_t cur[2];\n'
+                    '    for (int i = 0; i < 2; i++)\n'
+                    '        if (!rd((uint64_t)(ds_base + cuts[i].off), &cur[i], 4) ||\n'
+                    '            (cur[i] != cuts[i].orig && cur[i] != cuts[i].cut)) {\n'
+                    '            static int noted;\n'
+                    '            if (!noted++) LOG("[RED] main: DS frame-timing word at +%#x is %#x, expected %#x/%#x; leaving timing", cuts[i].off, cur[i], cuts[i].orig, cuts[i].cut);\n'
+                    '            return;\n'
+                    '        }\n'
+                    '    int changed = 0;\n'
+                    '    for (int i = 0; i < 2; i++) {\n'
+                    '        uint32_t want = target == 60 ? cuts[i].cut : cuts[i].orig;\n'
+                    '        if (cur[i] == want) continue;\n'
+                    '        uint32_t *dst = (uint32_t *)(ds_base + cuts[i].off);\n'
+                    '        dm_guest_write_prepare(dst, 4);\n'
+                    '        __atomic_store_n(dst, want, __ATOMIC_RELAXED);\n'
+                    '        sys_icache_invalidate(dst, 4);\n'
+                    '        changed = 1;\n'
+                    '    }\n'
+                    '    if (changed) LOG("main: DS frame timing %d fps (limiter + fixed step cuts %s; DM_DS_FPS=30 restores 30)", target, target == 60 ? "applied" : "reverted");\n'
+                    '}\n'
+                    'void dm_fps_lock_tick(void) {\n    ds_fps_tick();\n    witcher_fps_tick();')
+            replace('dm/host/hle_fpslock.c', '#include <mach/mach.h>',
+                    '#include <mach/mach.h>\n#include <libkern/OSCacheControl.h>')
+            # Translator: primitive_id-free fragment entry main0_p
+            replace('dm/gfx/tools/dmsh_build.py', 'def fs_dual(src):',
+                    'def fs_primitive(src):\n'
+                    '    """A primitive_id-free copy of a fragment main0 as main0_p, with\n'
+                    '    primitive_id := 0. Apple A13 rejects [[primitive_id]] in a\n'
+                    '    fragment function at pipeline creation; the host retries with\n'
+                    '    this entry only on that rejection. Exact for a\n'
+                    '    single-primitive (fullscreen) pass, which is the pass that\n'
+                    '    failed on device (Dark Souls 320x180 image pass). Returns the\n'
+                    '    extra source or None when the form is not recognised."""\n'
+                    '    if "[[primitive_id]]" not in src: return None\n'
+                    '    m = re.search(r"^.*\\bfragment\\s+main0_out\\s+main0\\s*\\(", src, re.M)\n'
+                    '    if not m: return None\n'
+                    '    body = re.sub(r"\\bmain0\\s*\\(", "main0_p(", src[m.start():], count=1)\n'
+                    '    struct_p = ""\n'
+                    '    pm = re.search(r"\\b(?:uint|int)\\s+(\\w+)\\s*\\[\\[primitive_id\\]\\]", body)\n'
+                    '    if pm:\n'
+                    '        name = pm.group(1)\n'
+                    '        body = re.sub(r",\\s*(?:uint|int)\\s+" + name + r"\\s*\\[\\[primitive_id\\]\\]", "", body, count=1)\n'
+                    '        body = re.sub(r"(?:uint|int)\\s+" + name + r"\\s*\\[\\[primitive_id\\]\\]\\s*,\\s*", "", body, count=1)\n'
+                    '        if "[[primitive_id]]" in body: return None\n'
+                    '    else:\n'
+                    '        st = re.search(r"struct\\s+(main0_in)\\s*\\{(.*?)\\};", src, re.S)\n'
+                    '        if not st: return None\n'
+                    '        mm = re.search(r"\\n\\s*(?:uint|int)\\s+(\\w+)\\s*\\[\\[primitive_id\\]\\];", st.group(2))\n'
+                    '        if not mm: return None\n'
+                    '        name = mm.group(1)\n'
+                    '        struct_p = "struct main0_in_p\\n{" + st.group(2).replace(mm.group(0), "\\n") + "};\\n"\n'
+                    '        body = body.replace("main0_in", "main0_in_p", 1)\n'
+                    '        body = re.sub(r"\\b\\w+\\." + name + r"\\b", name, body)\n'
+                    '    i = body.find("{")\n'
+                    '    if i < 0: return None\n'
+                    '    body = body[:i + 1] + f"\\n    uint {name} = 0;   // main0_p: primitive_id-free (A13)" + body[i + 1:]\n'
+                    '    return "\\n" + struct_p + body\n'
+                    '\n'
+                    'def fs_dual(src):')
+            replace('dm/gfx/tools/dmsh_build.py',
+                    "    fu, fmask = fs_uint(src) if j['stage'] == 'ps' else (None, 0)",
+                    "    fp = fs_primitive(src) if j['stage'] == 'ps' else None   # primitive_id-free entry (see fs_primitive)\n"
+                    "    fu, fmask = fs_uint(src) if j['stage'] == 'ps' else (None, 0)")
+            replace('dm/gfx/tools/dmsh_build.py',
+                    "    if fu or fd: plain = src; open(msl, 'w').write((fu or src) + (fd or ''))",
+                    "    if fu or fd or fp: plain = src; open(msl, 'w').write((fu or src) + (fd or '') + (fp or ''))")
+            replace('dm/gfx/tools/dmsh_build.py',
+                    "        if not lay and not fu and not fd: return 'metal failed', str(e)[:160], None",
+                    "        if not lay and not fu and not fd and not fp: return 'metal failed', str(e)[:160], None")
+            replace('dm/gfx/tools/dmsh_build.py',
+                    "        open(msl, 'w').write(plain); lay = fu = fd = None",
+                    "        open(msl, 'w').write(plain); lay = fu = fd = fp = None")
+            replace('dm/gfx/tools/dmsh_build.py',
+                    "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}),",
+                    "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_p': 'main0_p'} if fp else {}),")
+            # English pre-settings: every user-facing Chinese string in
+            # the classic iOS front end, string by string. The launcher
+            # dictionary values become their English keys (70 entries);
+            # cloud-save, FPS label, alerts and pad labels translated.
+            for old, new in (
+                    ("\"Game\": \"游戏\"", "\"Game\": \"Game\""),
+                    ("\"Frame generation\": \"插帧\"", "\"Frame generation\": \"Frame generation\""),
+                    ("\"Off\": \"关闭\"", "\"Off\": \"Off\""),
+                    ("\"Optical flow (experimental)\": \"光流插帧（实验性）\"", "\"Optical flow (experimental)\": \"Optical flow (experimental)\""),
+                    ("\"Generates one intermediate picture per real frame. Uses image optical flow, not the MetalFX frame interpolator. Real target is at most 60 for 120 Hz output; fast HUD motion may show artifacts.\": \"每两个真实帧之间生成一张中间画面。此模式使用图像光流，不是 Apple MetalFX 原生插帧；开启时真实目标最高 60 帧，争取 120Hz 显示。快速移动的文字、界面可能变形。\"", "\"Generates one intermediate picture per real frame. Uses image optical flow, not the MetalFX frame interpolator. Real target is at most 60 for 120 Hz output; fast HUD motion may show artifacts.\": \"Generates one intermediate picture per real frame. Uses image optical flow, not the MetalFX frame interpolator. Real target is at most 60 for 120 Hz output; fast HUD motion may show artifacts.\""),
+                    ("\"Controls\": \"操作\"", "\"Controls\": \"Controls\""),
+                    ("\"Performance\": \"性能\"", "\"Performance\": \"Performance\""),
+                    ("\"Version\": \"版本\"", "\"Version\": \"Version\""),
+                    ("\"Play\": \"开始游戏\"", "\"Play\": \"Play\""),
+                    ("\"Reset to tested defaults\": \"恢复已验证的默认设置\"", "\"Reset to tested defaults\": \"Reset to tested defaults\""),
+                    ("\"Brings back all settings this game was tested with.\": \"恢复此游戏经过测试的默认设置。\"", "\"Brings back all settings this game was tested with.\": \"Brings back all settings this game was tested with.\""),
+                    ("\"Memory available\": \"可用内存\"", "\"Memory available\": \"Memory available\""),
+                    ("\"Set at launch\": \"由启动参数设定\"", "\"Set at launch\": \"Set at launch\""),
+                    ("\"Set by an env file\": \"由配置文件设定\"", "\"Set by an env file\": \"Set by an env file\""),
+                    ("\"Frame rate\": \"目标帧率\"", "\"Frame rate\": \"Frame rate\""),
+                    ("\"30 fps\": \"30 帧/秒\"", "\"30 fps\": \"30 fps\""),
+                    ("\"60 fps\": \"60 帧/秒\"", "\"60 fps\": \"60 fps\""),
+                    ("\"120 fps\": \"120 帧/秒\"", "\"120 fps\": \"120 fps\""),
+                    ("\"Experimental engine timing target; actual performance and game speed need device testing.\": \"实验性帧率目标；实际帧率和游戏速度需要实机测试。\"", "\"Experimental engine timing target; actual performance and game speed need device testing.\": \"Experimental engine timing target; actual performance and game speed need device testing.\""),
+                    ("\"Original 30 fps\": \"原版 30 帧/秒\"", "\"Original 30 fps\": \"Original 30 fps\""),
+                    ("\"Removes the 30 fps limit with variable game timing. Actual frame rate depends on device performance.\": \"解除 30 帧限制，并按实际经过时间推进游戏。实际帧率取决于设备性能。\"", "\"Removes the 30 fps limit with variable game timing. Actual frame rate depends on device performance.\": \"Removes the 30 fps limit with variable game timing. Actual frame rate depends on device performance.\""),
+                    ("\"Unavailable pending shader fix\": \"等待着色器修复，暂不可用\"", "\"Unavailable pending shader fix\": \"Unavailable pending shader fix\""),
+                    ("\"This game needs a dual-source shader variant before Metal 4 pipelines can be enabled.\": \"此游戏的双源混合着色器仍需修复，暂时使用已能运行的标准渲染管线。\"", "\"This game needs a dual-source shader variant before Metal 4 pipelines can be enabled.\": \"This game needs a dual-source shader variant before Metal 4 pipelines can be enabled.\""),
+                    ("\"Dynamic resolution\": \"动态分辨率\"", "\"Dynamic resolution\": \"Dynamic resolution\""),
+                    ("\"Adjusts resolution between 70% and 100% under load. Turn off to keep full resolution for the selected console mode.\": \"根据负载在 70% 至 100% 之间调整分辨率。关闭后使用所选主机模式的完整分辨率。\"", "\"Adjusts resolution between 70% and 100% under load. Turn off to keep full resolution for the selected console mode.\": \"Adjusts resolution between 70% and 100% under load. Turn off to keep full resolution for the selected console mode.\""),
+                    ("\"Render scale\": \"内部渲染比例\"", "\"Render scale\": \"Render scale\""),
+                    ("\"Console mode\": \"主机模式\"", "\"Console mode\": \"Console mode\""),
+                    ("\"Docked\": \"底座模式\"", "\"Docked\": \"Docked\""),
+                    ("\"Handheld\": \"掌机模式\"", "\"Handheld\": \"Handheld\""),
+                    ("\"Upscaling\": \"超分辨率\"", "\"Upscaling\": \"Upscaling\""),
+                    ("\"Standard\": \"标准缩放（关闭超分）\"", "\"Standard\": \"Standard\""),
+                    ("\"MetalFX\": \"MetalFX 超分辨率\"", "\"MetalFX\": \"MetalFX\""),
+                    ("\"Uses more GPU time and can increase heat.\": \"需要额外 GPU 运算，可能增加发热；是否更流畅取决于内部渲染分辨率和设备性能。\"", "\"Uses more GPU time and can increase heat.\": \"Uses more GPU time and can increase heat.\""),
+                    ("\"Game language\": \"游戏语言\"", "\"Game language\": \"Game language\""),
+                    ("\"Display mode\": \"显示模式\"", "\"Display mode\": \"Display mode\""),
+                    ("\"Window\": \"窗口\"", "\"Window\": \"Window\""),
+                    ("\"Fullscreen\": \"全屏\"", "\"Fullscreen\": \"Fullscreen\""),
+                    ("\"Frame-rate counter\": \"显示实际帧率\"", "\"Frame-rate counter\": \"Frame-rate counter\""),
+                    ("\"Touch feedback\": \"触控振动反馈\"", "\"Touch feedback\": \"Touch feedback\""),
+                    ("\"Game rumble\": \"游戏振动\"", "\"Game rumble\": \"Game rumble\""),
+                    ("\"Rumble strength\": \"振动强度\"", "\"Rumble strength\": \"Rumble strength\""),
+                    ("\"Rumble cutoff\": \"振动过滤阈值\"", "\"Rumble cutoff\": \"Rumble cutoff\""),
+                    ("\"Frame buffering\": \"帧缓冲\"", "\"Frame buffering\": \"Frame buffering\""),
+                    ("\"Up to one frame more display latency.\": \"可能增加最多一帧的显示延迟。\"", "\"Up to one frame more display latency.\": \"Up to one frame more display latency.\""),
+                    ("\"Metal 4 pipelines\": \"Metal 4 渲染管线\"", "\"Metal 4 pipelines\": \"Metal 4 pipelines\""),
+                    ("\"Keeps a pipeline archive; uses more memory.\": \"保留渲染管线缓存，会占用更多内存。\"", "\"Keeps a pipeline archive; uses more memory.\": \"Keeps a pipeline archive; uses more memory.\""),
+                    ("\"Pipeline prebuild\": \"预编译渲染管线\"", "\"Pipeline prebuild\": \"Pipeline prebuild\""),
+                    ("\"The first start waits a few minutes for it, once.\": \"首次启动可能需要等待几分钟，完成后不必重复等待。\"", "\"The first start waits a few minutes for it, once.\": \"The first start waits a few minutes for it, once.\""),
+                    ("\"Encode thread\": \"独立渲染编码线程\"", "\"Encode thread\": \"Encode thread\""),
+                    ("\"Hold frames when late\": \"帧延迟时保持当前画面\"", "\"Hold frames when late\": \"Hold frames when late\""),
+                    ("\"Performance HUD\": \"性能监测面板\"", "\"Performance HUD\": \"Performance HUD\""),
+                    ("\"American English\": \"英语（美国）\"", "\"American English\": \"American English\""),
+                    ("\"British English\": \"英语（英国）\"", "\"British English\": \"British English\""),
+                    ("\"Japanese\": \"日语\"", "\"Japanese\": \"Japanese\""),
+                    ("\"French\": \"法语\"", "\"French\": \"French\""),
+                    ("\"German\": \"德语\"", "\"German\": \"German\""),
+                    ("\"Latin American Spanish\": \"西班牙语（拉丁美洲）\"", "\"Latin American Spanish\": \"Latin American Spanish\""),
+                    ("\"Spanish\": \"西班牙语\"", "\"Spanish\": \"Spanish\""),
+                    ("\"Italian\": \"意大利语\"", "\"Italian\": \"Italian\""),
+                    ("\"Dutch\": \"荷兰语\"", "\"Dutch\": \"Dutch\""),
+                    ("\"Canadian French\": \"法语（加拿大）\"", "\"Canadian French\": \"Canadian French\""),
+                    ("\"Portuguese\": \"葡萄牙语\"", "\"Portuguese\": \"Portuguese\""),
+                    ("\"Russian\": \"俄语\"", "\"Russian\": \"Russian\""),
+                    ("\"Korean\": \"韩语\"", "\"Korean\": \"Korean\""),
+                    ("\"Traditional Chinese\": \"繁体中文\"", "\"Traditional Chinese\": \"Traditional Chinese\""),
+                    ("\"Simplified Chinese\": \"简体中文\"", "\"Simplified Chinese\": \"Simplified Chinese\""),
+                    ("\"Brazilian Portuguese\": \"葡萄牙语（巴西）\"", "\"Brazilian Portuguese\": \"Brazilian Portuguese\""),
+                    ("\"Frame interpolation\": \"插帧\"", "\"Frame interpolation\": \"Frame interpolation\""),
+                    ("\"Not available on this device\": \"此设备暂不支持\"", "\"Not available on this device\": \"Not available on this device\""),
+                    ("\"Not implemented for this game\": \"此游戏暂未接入\"", "\"Not implemented for this game\": \"Not implemented for this game\""),
+                    ):
+                replace('dm/ios/Sources/LauncherSettings.swift', old, new)
+            for rel, old, new in (
+                    ('dm/ios/Sources/Launcher.swift', 'Locale(identifier: "zh_Hans_CN")', 'Locale(identifier: "en_US")'),
+                    ('dm/ios/Sources/Launcher.swift', '"iCloud \u5b58\u6863"', '"iCloud saves"'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u81ea\u52a8\u540c\u6b65"', '"Automatic sync"'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u5404\u8bbe\u5907\u4f7f\u7528\u540c\u4e00 iCloud \u8d26\u53f7\u3002\u8fdb\u5165\u6e38\u620f\u65f6\u8bfb\u53d6\u5b58\u6863\uff0c\u4fdd\u5b58\u540e\u81ea\u52a8\u540c\u6b65\u3002"', '"Use the same iCloud account on each device. Saves are read when the game starts and synced after saving."'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u9009\u62e9 iCloud \u4e91\u76d8\u6587\u4ef6\u5939\u2026"', '"Choose iCloud Drive folder\u2026"'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u9009\u62e9\u5176\u4ed6\u6587\u4ef6\u5939\u2026"', '"Choose another folder\u2026"'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u5df2\u4fdd\u5b58\u3002\u5f00\u59cb\u6e38\u620f\u540e\u5c06\u4f7f\u7528\u6b64\u6587\u4ef6\u5939\u3002"', '"Saved. This folder will be used when the game starts."'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u65e0\u6cd5\u4fdd\u5b58\u6b64\u6587\u4ef6\u5939\uff0c\u8bf7\u9009\u62e9\u5176\u4ed6\u6587\u4ef6\u5939\u3002"', '"Could not save this folder. Please choose another folder."'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u5173\u95ed\u4e91\u5b58\u6863"', '"Turn off cloud saves"'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u8bf7\u9009\u62e9 iCloud \u4e91\u76d8\u6587\u4ef6\u5939\uff0c\u5e76\u5728 Mac \u7aef\u9009\u62e9\u540c\u4e00\u6587\u4ef6\u5939\u3002\u6e38\u620f\u542f\u52a8\u65f6\u8bfb\u53d6\u4e91\u5b58\u6863\uff0c\u4fdd\u5b58\u540e\u540c\u6b65\uff1b\u88ab\u66ff\u6362\u7684\u5b58\u6863\u4fdd\u7559\u5728 save-backups \u4e2d\u3002"', '"Choose an iCloud Drive folder, and choose the same folder on the Mac. Cloud saves are read when the game starts and synced after saving; replaced saves are kept in save-backups."'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u4e4b\u524d\u9009\u62e9\u7684\u6587\u4ef6\u5939\u5df2\u65e0\u6cd5\u8bfb\u53d6\uff08\u5e94\u7528\u7b7e\u540d\u5df2\u6539\u53d8\uff09\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002"', '"The folder chosen before can no longer be read (the app signature changed). Please choose it again."'),
+                    ('dm/ios/Sources/Launcher.swift', '"\u5173\u95ed"', '"Off"'),
+                    ('dm/ios/Sources/Launcher.swift', '\u4e91\u5b58\u6863', 'Cloud saves'),
+                    ('dm/ios/Sources/front_ios.m', '@"\u6e32\u67d3 %.0f \u00b7 \u663e\u793a %.0f"', '@"render %.0f - display %.0f"'),
+                    ('dm/ios/Sources/main.m', '@"\u5361\u5e26\u6682\u65f6\u65e0\u6cd5\u542f\u52a8"', '@"Game cannot start yet"'),
+                    ('dm/ios/Sources/main.m', '@"\u8bf7\u68c0\u67e5\u8be5\u6e38\u620f\u7684\u8d44\u6e90\u662f\u5426\u5df2\u5b8c\u6574\u79fb\u5165\u6e38\u620f\u5323\u3002"', '@"Check that this game\'s files were fully moved into the game box."'),
+                    ('dm/ios/Sources/main.m', '@"\u6e38\u620f\u81ea\u5e26\u5f15\u64ce\u672a\u80fd\u542f\u52a8\u3002"', '@"The game\'s built-in engine could not start."'),
+                    ('dm/ios/Sources/main.m', '@"\u597d"', '@"OK"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u5954\u8dd1"', '@"Run"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u7784\u51c6"', '@"Aim"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u6295\u63b7"', '@"Throw"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u5df2\u9501\u6cb9\u95e8"', '@"Throttle locked"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u6cb9\u95e8\u9501"', '@"Throttle lock"'),
+                    ('dm/ios/Sources/DmGamepad.m', '@"\u5239\u8f66"', '@"Brake"'),
+                    ):
+                replace_all(rel, old, new)
 
             pairs = (
                 ('dm/gfx/tools/dmsh_legacy_atomic.py', 'dm/gfx/tools/dmsh_legacy_atomic.py'),

@@ -61,6 +61,8 @@ jobs:
       - name: build slim IPA
         run: |
           mkdir -p "$RUNNER_TEMP/out"
+          printf 'DM_PRESENT_HZ=60\nDM_DS_FPS=60\nDM_DS_TOUCH=1\nDM_DS_LOG=1\nDM_DS_CAM_SENS=1.35\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
           PATCHED="$RUNNER_TEMP/inputs/patched" \
@@ -71,13 +73,13 @@ jobs:
           DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
           DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
           DM_SHOW_FPS=1 \
-          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-bake.ipa" \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-controls.ipa" \
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
-      - name: verify bake build (metallibs, bake strings, no romfs)
+      - name: verify controls build (metallibs, controls/English/log strings, no romfs)
         run: |
-          python3 - "$RUNNER_TEMP/out/hard-core-2-bake.ipa" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/out/hard-core-2-controls.ipa" <<'PYEOF'
           import sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = z.namelist()
@@ -88,18 +90,27 @@ jobs:
           exe = [n for n in names if n.endswith('/DmIOS')][0]
           data = z.read(exe)
           for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
-                    b'Building shaders (failed', b'phys_footprint'):
+                    b'Building shaders (failed', b'phys_footprint',
+                    b'hard core 2 touch controls on', b'DM_DS_TOUCH', b'DM_DS_CAM_SENS',
+                    b'[ds] frame=', b'[ds-spike]', b'[ds-black]', b'[ds-input]',
+                    b'primitive_id fallback main0_p', b'DS frame timing',
+                    b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
+                    b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
               assert s in data, s
-          print('bake verify ok')
+          # English pre-settings: no Chinese UI strings in the executable
+          for zh in ('\u5f00\u59cb\u6e38\u620f', '\u4e91\u5b58\u6863', '\u6062\u590d\u5df2\u9a8c\u8bc1\u7684\u9ed8\u8ba4\u8bbe\u7f6e',
+                     '\u53ef\u7528\u5185\u5b58', '\u5954\u8dd1', '\u7784\u51c6'):
+              assert zh.encode() not in data, zh
+          print('controls verify ok')
           PYEOF
       - name: upload IPA to private data repo only
         if: success()
         env:
           GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          gh release create ipa-bake-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 bake IPA" --notes "Private test IPA with first-launch whole-set shader bake. No romfs inside." 2>/dev/null || true
-          gh release upload ipa-bake-v1 "$RUNNER_TEMP/out/hard-core-2-bake.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          gh release create ipa-controls-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 controls IPA" --notes "Private test IPA: DS touch controls, advanced logs, black-scene fixes, 60 fps cuts, English pre-settings, shader bake. No romfs inside." 2>/dev/null || true
+          gh release upload ipa-controls-v1 "$RUNNER_TEMP/out/hard-core-2-controls.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
           ls -la "$RUNNER_TEMP/out"
       - name: upload logs (public artifact, logs only)
         if: always()
