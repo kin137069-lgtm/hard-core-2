@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 14
+OVERLAY_VERSION = 15
 
 
 def say(message):
@@ -108,25 +108,49 @@ def classic_engine(cache):
             replace(legacy_renderer, 'rp.depthAttachment.clearDepth = c->c.f[0];',
                     'rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];')
 
-            # First-launch whole-set native Metal bake (dm_bake.inc): every
-            # shader function + every derivable pipeline descriptor built
-            # behind the frontend prepare gate before the guest boots,
-            # captured by the binary archive, then released (not resident).
+            # First-launch whole-set native Metal bake (dm_bake.inc): all
+            # 3,099 shaders (depth-zero/entry_z applied in dm_bake_arm
+            # before shmap_load/warm) + recorded exact pipelines claimed
+            # resident into g_pso behind the frontend gate, archive as
+            # second layer (flush+verify per 8 adds, <=8-row quarantine).
+            # Canonical cover pipelines dropped: 0/236 matched exact
+            # draws and their stage-less batch poisoned archive serialize.
             # DM_BAKE=0 restores the old warm/on-demand path exactly.
             shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_bake.inc',
                             engine / 'dm/gfx/nvn/dm_bake.inc')
             additions.append(engine / 'dm/gfx/nvn/dm_bake.inc')
+            # Texture lag (dm_ds_tex.inc): content-hash skip of identical
+            # dirty re-uploads (65,153 re-uploads vs 352 first on device)
+            # + persistent BC->ASTC/R8/RG8 transcode cache in Documents,
+            # [ds-tex] census. DM_DS_TEX=0 stock path exactly.
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_ds_tex.inc',
+                            engine / 'dm/gfx/nvn/dm_ds_tex.inc')
+            additions.append(engine / 'dm/gfx/nvn/dm_ds_tex.inc')
+            replace(legacy_renderer, '#include "nvn_legacy_sparse.inc"\n',
+                    '#include "nvn_legacy_sparse.inc"\n#include "dm_ds_tex.inc"\n')
+            replace(legacy_renderer,
+                    '            if (clean && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex)) { clean = 0;',
+                    '            int ds_tex_lost = 0;\n'
+                    '            if (clean && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex)) { clean = 0; ds_tex_lost = 1;')
+            replace(legacy_renderer,
+                    '            id<MTLTexture> reuse = nil;',
+                    '            if (!ds_tex_lost && dm_ds_tex_reupload_skip(pk, t)) return pk->tex;\n'
+                    '            id<MTLTexture> reuse = nil;')
+            replace(legacy_renderer,
+                    '        pk->tex = pkg_upload(t, &pk->stamp, nil, 0);',
+                    '        pk->tex = dm_ds_tex_first_upload(t, &pk->stamp);')
             replace(legacy_renderer, '#include "nvn_prepare.h"\n',
                     '#include "nvn_prepare.h"\n'
                     'int dm_bake_enabled(void);\n'
                     'static void dm_bake_arm(void);\n'
                     'static void dm_bake_run(void);\n'
                     'static void dm_bake_warm_drain(void);\n'
-                    'static void dm_bake_ram_log(unsigned long long frame);\n')
+                    'static void dm_bake_ram_log(unsigned long long frame);\n'
+                    'static void dm_bake_suspend_flush(void);\n')
             replace(legacy_renderer,
                     'static void warm_worker(NSArray<NSString *> *paths) {',
                     '#include "dm_bake.inc"\n'
-                    'static void warm_worker(NSArray<NSString *> *paths) {')
+                    'static void warm_worker(NSArray<NSString *> *paths) {')  # dm_bake_exact_build defined in the include, above warm_row
             replace(legacy_renderer,
                     'atomic_store(&g_prepare_total, (uint32_t)rows.count);',
                     'atomic_fetch_add(&g_prepare_total, (uint32_t)rows.count);')
@@ -141,6 +165,17 @@ def classic_engine(cache):
                     'mtl_init(); dm_bake_arm(); shmap_load(); // warm_start runs synchronously on this worker.\n'
                     '            dm_bake_run();\n'
                     '            dm_bake_warm_drain();')
+            replace(legacy_renderer,
+                    'static int warm_row(NSString *line, NSMutableDictionary<NSString *, NvShader *> *dict) {',
+                    'static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *, NvShader *, NvShader *, id<MTLFunction>, int, int, NSError **, NSString *);\n'
+                    'static int warm_row(NSString *line, NSMutableDictionary<NSString *, NvShader *> *dict) {')
+            replace(legacy_renderer,
+                    '        NSError *e = nil; id ps = pso_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e);',
+                    '        NSError *e = nil; id ps = dm_bake_exact_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e, c[1]);')
+            # Suspend/drain: persist exact recording + archive flush.
+            replace(legacy_renderer,
+                    'void mtl_drain(void) { pso_learning_drain_timeout(100);',
+                    'void mtl_drain(void) { dm_bake_suspend_flush(); pso_learning_drain_timeout(100);')
             replace(legacy_renderer,
                     '    tex_format_stat();\n    if (g_allocprof > 0) {',
                     '    tex_format_stat();\n    dm_bake_ram_log(frame);\n    if (g_allocprof > 0) {')

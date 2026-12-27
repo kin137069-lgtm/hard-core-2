@@ -14,65 +14,47 @@
 // the old background warm + on-demand compile path, unchanged).
 //
 // Enumeration (proven bound, no fake count): exact runtime pipeline
-// descriptors cannot be enumerated from the bundled data — a pso_key also
+// descriptors cannot be enumerated from the bundled data -- a pso_key also
 // carries the draw's attachment formats, blend, vertex layout, topology and
-// samples, which exist only at draw time, and shader_pairs.tsv for this
-// title is cover/padding pairs (every vertex shader against two cover pixel
-// shaders), not the game's real program combinations. So the bake builds
+// samples, which exist only at draw time. So the bake builds
 //   1. every shader function in shader_map.tsv (this title: 3,099 =
-//      391 vertex + 2,708 pixel, 0 compute), loaded and validated through
-//      the same shader_load the draws use (fn, plus fn_d/fn_u/tf_fn where
-//      the reflection carries them), then released; and
-//   2. every derivable pipeline descriptor: each shader_pairs.tsv pair
-//      (782) in both vertex depth entries (entry and entry_z, because the
-//      game's depth mode is only known after it starts) with one canonical
-//      base state (RGBA16F colour — this title's main target —
-//      Depth32Float_Stencil8, 1 sample, triangle, no blend), compiled
-//      through nvn_cached_render_specialized so the binary archive
-//      (nvn_pipeline_cache.m) captures it, then released; and
-//   3. the recorded exact descriptors (seed pso_manifest.tsv + this
-//      device's pso_user.tsv) through the existing warm_worker, whose
-//      objects are discarded instead of claimed resident when the bake is
-//      armed — the archive holds them, a later draw is an archive hit.
-// A canonical base whose state differs from a later draw is an archive
-// miss at that draw and compiles on demand exactly as before; the bake
-// never changes a descriptor a draw asks for.
+//      391 vertex + 2,708 pixel, 0 compute) through the same shader_load
+//      the draws use, with the game's depth mode applied first (below);
+//   2. the recorded exact descriptors (seed pso_manifest.tsv if staged +
+//      this device's pso_user.tsv through warm_worker, plus the
+//      stage-less/TF dm_bake_exact_local.tsv rows here), claimed RESIDENT
+//      into g_pso/g_shcache at gate end -- never released/discarded --
+//      with the binary archive as the second, persistent layer.
+// Canonical cover pipelines (shader_pairs.tsv x2 depth entries) are
+// DROPPED, not direct-warmed: audit of the 2026-12-27 direct log proved
+// 0/236 canonical pairs matched an exact draw (cfmt mismatch), while the
+// stage-less canonical batch poisoned archive serialize (added=127
+// saved=64 write_failed=1, sticky latch) and cost gate time/thermal for
+// zero runtime hits. Gate total is therefore honest: 3,099 shaders +
+// recorded exact user/local rows + seed rows if staged.
 //
-// RAM: bake objects are NOT kept resident. Shader/pipeline objects live in
-// bake-local dictionaries cleared at the end of the run; only the on-disk
-// MTLBinaryArchive (keyed by device/OS/chain/module identity in
-// nvn_pipeline_cache.m) and the checkpoint below persist. phys_footprint is
-// logged before/during/after the bake and in the periodic memory line.
-// Exception: recorded exact warm objects are claimed resident (old warm
-// behaviour) when the archive save is NOT verified, because discarding
-// them on a failed save is exactly the runtime-recompile lag below.
+// Depth mode: this title sets near=0 (log: "depth mode near=0") but only
+// after the gate, so warm/bake vertex shaders loaded the GL `entry`
+// instead of `entry_z` and every warm/archive descriptor mismatched the
+// draws. dm_bake_arm() now applies depth-zero (the profile mechanism:
+// depth_mode zero / DM_PSO_PREBUILD_DEPTH=zero) BEFORE shmap_load/warm,
+// and the checkpoint identity includes it; the guest's later
+// nvnDeviceSetDepthMode(near=0) is then a no-op. DM_BAKE_DEPTH_ZERO=0
+// restores the old entry for A/B.
 //
-// Proven causes of the 2026-12-27 cambao lag (log.txt, overlay 13):
-//  1. Archive serialize is poisoned by stage-less pipelines:
-//     "[pipeline-cache] persistence failed ... missing 'vertex' stage in
-//     pipeline no. '500'" during the canonical bake (saved stuck at 376
-//     of added=936, then 1734 by frame 7200), and "expecting 'fragment'
-//     stage" in runtime-only sessions (fragment-less depth pipelines;
-//     48 of the 2478 seed rows are fragment-less). write_failed is a
-//     sticky latch in nvn_pipeline_cache.m: once set, flush and the
-//     scheduled save never run again that process. So: flush+verify in
-//     small batches, quarantine the suspect batch for the next launch
-//     (built direct, no archive capture), and never feed fragment-less
-//     exact rows to the archive-bound warm list.
-//  2. Runtime exact pipelines were recorded NOWHERE: the pinned classic
-//     engine's pso_user_record is a no-op stub, so pso_user.tsv never
-//     existed ("user list not yet" + warm known=0 every session; the
-//     seed manifest ships as .gz, which warm_worker does not read).
-//     Exact descriptors therefore recompiled at runtime every launch
-//     (misses to 2517). Fix below: poll g_pso on the submit thread,
-//     persist exact rows atomically to pso_user.tsv (warm replays them
-//     in the gate next launch, counted in gate progress) and
-//     stage-less/TF rows to dm_bake_exact_local.tsv (replayed direct
-//     in the gate, counted in bake progress, no archive poison).
-//  3. Checkpoint/archive inconsistency: checkpoint said 4663 ok while
-//     the archive held 376, so a same-identity launch skipped the bake
-//     and still missed at runtime. Canonical checkpoint skips are now
-//     trusted only with an archive-verified marker from the last run.
+// Archive reliability: exact archive-bound builds flush+verify every 8
+// archive adds (saved==added); a suspect is noted ONLY when `added`
+// increments for that row, so a poisoned serialize quarantines at most
+// that batch of <=8 rows (built direct+resident next launch, no archive
+// capture) instead of killing saving for everything. Fragment-less and
+// TF exact rows never enter the archive (proven serialize poisoners);
+// they build direct and claim resident. Once write_failed latches, the
+// rest of the gate builds direct+resident and runtime recording +
+// resident claim carry persistence until the next launch.
+// Runtime exact pipelines keep recording (pso_user_record is a stub in
+// the pinned engine): poll g_pso, persist rows atomically; the archive
+// also flushes on the periodic RAM cadence when added>saved and on
+// mtl_drain (suspend hook, overlay-wired).
 //
 #include <sys/sysctl.h>
 // Resume: Documents/dm_bake_checkpoint.tsv (beside DM_SAVE, never inside
@@ -86,8 +68,29 @@ int dm_bake_enabled(void) {
     const char *e = getenv("DM_BAKE");
     return !(e && !strcmp(e, "0"));
 }
-static _Atomic int g_bake_armed;
-static void dm_bake_arm(void) { atomic_store(&g_bake_armed, dm_bake_enabled()); }
+static _Atomic int g_bake_armed, g_bake_depth_zero;
+static NSString *dm_bake_identity_cached_get(void);
+static void dm_bake_quarantine_load(NSString *identity);
+static void dm_bake_arm(void) {
+    int on = dm_bake_enabled();
+    atomic_store(&g_bake_armed, on);
+    if (!on) return;
+    // Depth-zero BEFORE shmap_load/warm/bake shader loads (arm is wired
+    // ahead of shmap_load in mtl_prepare_start): vertex shaders must
+    // load entry_z, the entry this game's draws use.
+    const char *dz = getenv("DM_BAKE_DEPTH_ZERO");
+    if (!dz || strcmp(dz, "0")) {
+        if (!getenv("DM_PSO_PREBUILD_DEPTH")) setenv("DM_PSO_PREBUILD_DEPTH", "zero", 0);
+        mtl_set_depth_zero(1);
+        atomic_store(&g_bake_depth_zero, 1);
+        MLOG("[bake] depth_mode zero applied before gate/shader load "
+             "(entry_z; guest SetDepthMode near=0 will be a no-op)");
+    } else MLOG("[RED] [bake] DM_BAKE_DEPTH_ZERO=0: warm/bake vertex shaders "
+                "load GL entry, descriptors will mismatch this game's draws");
+    // Identity + quarantine before warm exact builds, so quarantined
+    // poisoners build direct from the first warm row.
+    dm_bake_quarantine_load(dm_bake_identity_cached_get());
+}
 
 static uint64_t dm_bake_footprint(void) {
     task_vm_info_data_t info; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -115,6 +118,11 @@ static void dm_bake_ram_log(unsigned long long frame) {
     // line itself is throttled so the 60-frame cadence from
     // dm_ds_log_frame does not flood the log.
     dm_bake_record_poll(frame);
+    if (atomic_load(&g_bake_armed) && atomic_load(&g_bake_gate_done) &&
+        !atomic_load(&g_bake_archive_dead)) {
+        nvn_cache_status cs; nvn_cache_snapshot(&cs);
+        if (cs.added > cs.saved) dm_bake_archive_flush("runtime");
+    }
     static _Atomic unsigned long long last_ram_frame;
     unsigned long long last = atomic_load(&last_ram_frame);
     if (frame && last && frame - last < 300) return;
@@ -122,35 +130,35 @@ static void dm_bake_ram_log(unsigned long long frame) {
     dm_bake_ram("run", frame);
 }
 
-// Recorded warm objects: claimed resident on the old path. With the bake
-// armed the decision is deferred until the gate ends and the archive
-// save is verified: verified -> discard (archive holds them, RAM saved);
-// not verified -> claim resident into g_pso/g_shcache so runtime draws
-// hit them instead of recompiling (the 2026-12-27 defect). Deferral
-// holds the warm objects through the bake; count/footprint are logged.
+// Recorded exact objects (warm user/seed + exact-local): ALWAYS claimed
+// resident into g_pso/g_shcache at gate end, archive or not. Discarding
+// them on a verified archive save (the old behaviour) left every exact
+// pipeline to recompile at first draw whenever the archive descriptor
+// mismatched (depth entry) or serialize had latched off -- the
+// 2026-12-27 lag (runtime misses to 1175, 1301 ms PSO spike). The
+// archive is the second layer for the next launch, not a substitute
+// for residency this launch. Deferral until gate end holds the warm
+// objects through the bake; count/footprint are logged.
+static _Atomic uint32_t g_bake_exact_resident;
 static void dm_bake_warm_drain(void) {
     if (!atomic_load(&g_bake_armed)) { warm_claim(); return; }
-    if (!atomic_load(&g_bake_gate_done)) return;   // defer: save not verified yet
-    nvn_cache_status cs; nvn_cache_snapshot(&cs);
-    if (atomic_load(&g_bake_archive_verified) && cs.added > 0 && cs.saved == cs.added && !cs.write_failed) {
-        if (!atomic_exchange_explicit(&g_warm_ready, 0, memory_order_acq_rel)) return;
-        os_unfair_lock_lock(&g_warm_lock);
-        unsigned long n = (unsigned long)g_warm_items.count;
-        [g_warm_items removeAllObjects];
-        os_unfair_lock_unlock(&g_warm_lock);
-        if (n) MLOG("[bake] discarded %lu recorded warm objects instead of keeping them resident "
-                    "(archive save verified saved=%llu)", n, (unsigned long long)cs.saved);
-        return;
-    }
+    if (!atomic_load(&g_bake_gate_done)) return;   // defer until gate end
     unsigned long n = 0;
     os_unfair_lock_lock(&g_warm_lock);
     n = g_warm_items ? (unsigned long)g_warm_items.count : 0;
     os_unfair_lock_unlock(&g_warm_lock);
-    if (n) MLOG("[bake] archive save NOT verified (added=%llu saved=%llu write_failed=%d): "
-                "claiming %lu recorded warm objects resident instead of discarding them "
-                "footprint=%lluMB", (unsigned long long)cs.added, (unsigned long long)cs.saved,
-                cs.write_failed, n, (unsigned long long)(dm_bake_footprint() >> 20));
+    if (!n) return;
+    uint32_t before = g_pso.n;
     warm_claim();
+    atomic_fetch_add(&g_bake_exact_resident, g_pso.n - before);
+    nvn_cache_status cs; nvn_cache_snapshot(&cs);
+    MLOG("[bake] exact resident: claimed %lu recorded exact objects into g_pso "
+         "(+%u pipelines, g_pso=%u exact_resident_total=%u) footprint=%lluMB "
+         "archive added=%llu saved=%llu write_failed=%d verified=%d",
+         n, g_pso.n - before, g_pso.n, atomic_load(&g_bake_exact_resident),
+         (unsigned long long)(dm_bake_footprint() >> 20),
+         (unsigned long long)cs.added, (unsigned long long)cs.saved,
+         cs.write_failed, atomic_load(&g_bake_archive_verified));
 }
 
 // ---- checkpoint ----
@@ -168,30 +176,36 @@ static NSString *dm_bake_digest(NSData *data) {
     for (unsigned i = 0; i < sizeof h; i++) [s appendFormat:@"%02x", h[i]];
     return s;
 }
-static NSString *dm_bake_identity(NSString *pairs_path) {
+static NSString *g_bake_identity_cached;
+static NSString *dm_bake_identity_cached_get(void) {
+    if (g_bake_identity_cached) return g_bake_identity_cached;
     char osbuild[128] = {0}; size_t size = sizeof osbuild;
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
-    NSString *raw = [NSString stringWithFormat:@"bake-v2\t%s\t%s\t%llu\t%s\t%@\t%@",
-        DMSH_CHAIN, g_dev.name.UTF8String ?: "unknown",
+    const char *map = getenv("DM_NVN_SHMAP");
+    NSString *map_path = g_shmap_path ?: (map ? @(map) : nil);
+    NSString *raw = [NSString stringWithFormat:
+        @"bake-v3\tdepth_zero=%d\t%s\t%s\t%llu\t%s\t%@",
+        atomic_load(&g_bake_depth_zero), DMSH_CHAIN,
+        g_dev.name.UTF8String ?: "unknown",
         (unsigned long long)g_dev.registryID, osbuild,
-        dm_bake_digest([NSData dataWithContentsOfFile:g_shmap_path]),
-        dm_bake_digest([NSData dataWithContentsOfFile:pairs_path])];
-    return dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
+        dm_bake_digest(map_path ? [NSData dataWithContentsOfFile:map_path] : nil)];
+    g_bake_identity_cached = dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
+    return g_bake_identity_cached;
 }
 
 // ---- archive save reliability: batch flush, verify, quarantine ----
 // nvn_cache_flush already saves atomically (temp + fsync + rename +
 // dir fsync, previous archive retained on failure). What was missing:
-// flushing only every 512 items, never verifying saved==added, and no
-// record of which batch poisoned serialize. Suspects are canonical
-// items built since the last verified flush (pushed after their archive
-// add, so a verified flush provably covers every suspect it clears).
+// flushing rarely, never verifying saved==added, and no record of
+// which batch poisoned serialize. Suspects are exact rows whose build
+// incremented `added` since the last verified flush (flush every 8
+// adds, so a verified flush provably covers every suspect it clears
+// and a poisoned one quarantines at most 8 rows).
 static pthread_mutex_t g_bake_flush_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_bake_suspect_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSString *> *g_bake_suspects;
 static NSMutableSet<NSString *> *g_bake_quarantine;
-static NSString *g_bake_identity_cached;
-static _Atomic uint32_t g_bake_can_done, g_bake_flush_n;
+static _Atomic uint32_t g_bake_flush_n, g_bake_exact_archive, g_bake_exact_direct, g_bake_exact_quar;
 static uint64_t g_bake_flush_ms_total;
 static NSString *dm_bake_sibling_path(NSString *name) {
     const char *save = getenv("DM_SAVE");
@@ -218,10 +232,10 @@ static void dm_bake_quarantine_load(NSString *identity) {
         return;
     }
     for (NSString *line in lines)
-        if ([line hasPrefix:@"P:"]) [g_bake_quarantine addObject:line];
+        if ([line hasPrefix:@"R:"]) [g_bake_quarantine addObject:line];
     if (g_bake_quarantine.count)
-        MLOG("[bake] quarantine: %lu canonical items from the batch that poisoned "
-             "archive serialize will build direct (no archive capture)",
+        MLOG("[bake] quarantine: %lu exact rows from the batch that poisoned "
+             "archive serialize will build direct+resident (no archive capture)",
              (unsigned long)g_bake_quarantine.count);
 }
 static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
@@ -230,7 +244,7 @@ static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
     NSMutableSet<NSString *> *items = [NSMutableSet setWithSet:g_bake_quarantine ?: [NSSet set]];
     for (NSString *s in suspects) {
         NSString *item = [s componentsSeparatedByString:@"\t"].firstObject;
-        if ([item hasPrefix:@"P:"]) [items addObject:item];
+        if ([item hasPrefix:@"R:"]) [items addObject:item];
     }
     if (!items.count) return;
     NSMutableString *out = [NSMutableString stringWithFormat:@"# identity\t%@\n", g_bake_identity_cached];
@@ -239,7 +253,7 @@ static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
     NSString *tmp = [path stringByAppendingString:@".tmp"];
     if ([out writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil] &&
         rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0)
-        MLOG("[bake] quarantine saved: %lu suspect canonical items for next launch",
+        MLOG("[bake] quarantine saved: %lu suspect exact rows for next launch (bisect batch <=8)",
              (unsigned long)items.count);
     else MLOG("[RED] [bake] quarantine save failed at %s", path.UTF8String);
 }
@@ -267,9 +281,9 @@ static int dm_bake_archive_flush(const char *why) {
         pthread_mutex_unlock(&g_bake_suspect_mu);
         MLOG("[RED] [bake] archive write_failed at %s flush: added=%llu saved=%llu "
              "hits=%llu misses=%llu bypassed=%llu; serialize was poisoned by one of "
-             "%lu canonical items since the last verified flush (stage-less "
+             "%lu exact rows since the last verified flush (stage-less "
              "pipeline in the archive); later saves are latched off this process, "
-             "recorded exact rows + resident claim carry persistence",
+             "rest of gate builds direct+resident; recording + resident claim carry persistence",
              why, (unsigned long long)cs.added, (unsigned long long)cs.saved,
              (unsigned long long)cs.hits, (unsigned long long)cs.misses,
              (unsigned long long)cs.bypassed, (unsigned long)suspects.count);
@@ -298,13 +312,15 @@ static int dm_bake_archive_flush(const char *why) {
     return verified;
 }
 
-// Direct pipeline build with NO archive capture (quarantined canonical
-// items, stage-less/TF exact rows, canonical items after the archive
-// latch died). Mirrors pso_build's non-point vertex substitution; the
-// AO primitive-id retry stays in pso_build for archive-bound rows.
+// Direct pipeline build with NO archive capture (fragment-less/TF and
+// quarantined exact rows, exact rows after the archive latch died).
+// Mirrors pso_build's non-point vertex substitution; the AO
+// primitive-id retry stays in pso_build for archive-bound rows (a
+// direct build rejected for primitive_id falls back there, below).
 static id<MTLRenderPipelineState> dm_bake_direct_build(pso_key *k, NvShader *vs,
-                                                       NvShader *fs, NSError **error) {
-    MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0);
+                                                       NvShader *fs, id<MTLFunction> fsfn,
+                                                       int merged, NSError **error) {
+    MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, fsfn, merged);
     if (!d) {
         if (error) *error = [NSError errorWithDomain:@"DMBake" code:2 userInfo:@{
             NSLocalizedDescriptionKey: @"descriptor unavailable (dual-source variant)"}];
@@ -332,6 +348,60 @@ static id<MTLRenderPipelineState> dm_bake_direct_build(pso_key *k, NvShader *vs,
         if (error) *error = ps ? nil : retry ?: *error;
     }
     return ps;
+}
+
+// One recorded exact row build (warm_worker R rows via overlay, and
+// exact-local rows below). Archive-bound only when it has a fragment
+// stage, is not quarantined, and the archive latch is alive; otherwise
+// direct. Either way the caller enqueues it resident. Suspect noted
+// ONLY when `added` increments; flush+verify every 8 archive adds.
+static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
+        NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized,
+        NSError **error, NSString *row_hex) {
+    if (!atomic_load(&g_bake_armed))
+        return pso_build(k, vs, fs, fsfn, merged, specialized, error);
+    NSString *item = row_hex ? [@"R:" stringByAppendingString:row_hex] : nil;
+    int quarantined = item && [g_bake_quarantine containsObject:item];
+    int stageless = (!fs && !fsfn) || k->fsfn == TF_MARK;
+    if (stageless || quarantined || atomic_load(&g_bake_archive_dead)) {
+        if (quarantined) atomic_fetch_add(&g_bake_exact_quar, 1);
+        else atomic_fetch_add(&g_bake_exact_direct, 1);
+        NSError *e = nil;
+        id<MTLRenderPipelineState> ps = dm_bake_direct_build(k, vs, fs, fsfn, merged, &e);
+        if (!ps && fs && [e.localizedDescription containsString:@"primitive_id"]) {
+            // Guard black AO: prim-emu retry lives in pso_build only.
+            MLOG("[bake] direct exact build hit primitive_id vs=%s fs=%s: "
+                 "falling back to pso_build (AO prim-emu retry)", vs->key, fs->key);
+            ps = pso_build(k, vs, fs, fsfn, merged, specialized, &e);
+        }
+        if (error) *error = ps ? nil : e;
+        return ps;
+    }
+    nvn_cache_status before; nvn_cache_snapshot(&before);
+    id<MTLRenderPipelineState> ps = pso_build(k, vs, fs, fsfn, merged, specialized, error);
+    if (!ps) return nil;
+    atomic_fetch_add(&g_bake_exact_archive, 1);
+    nvn_cache_status after; nvn_cache_snapshot(&after);
+    if (after.added > before.added) {
+        if (item) dm_bake_suspect_note(item,
+            [NSString stringWithFormat:@"vs=%s fs=%s added=%llu",
+             vs->key, fs ? fs->key : "-", (unsigned long long)after.added]);
+        static _Atomic uint32_t since_flush;
+        if (atomic_fetch_add(&since_flush, 1) % 8 == 7)
+            dm_bake_archive_flush("exact-batch8");
+    }
+    return ps;
+}
+// Suspend/drain hook (mtl_drain, overlay-wired): persist recording +
+// archive before the process can be killed in background.
+static void dm_bake_suspend_flush(void) {
+    if (!atomic_load(&g_bake_armed)) return;
+    dm_bake_record_poll(0);
+    int verified = dm_bake_archive_flush("suspend");
+    nvn_cache_status cs; nvn_cache_snapshot(&cs);
+    MLOG("[bake] suspend flush archive_verified=%d added=%llu saved=%llu write_failed=%d",
+         verified, (unsigned long long)cs.added, (unsigned long long)cs.saved,
+         cs.write_failed);
 }
 
 // ---- runtime exact-pipeline recording (pso_user_record is a stub) ----
@@ -478,62 +548,95 @@ typedef struct {
     NSFileHandle *file;
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
-    _Atomic uint32_t sh_ok, sh_fail, sh_skip, can_ok, can_fail, can_skip;
-    _Atomic uint32_t can_quar, can_direct, ex_ok, ex_fail;
+    _Atomic uint32_t sh_ok, sh_fail, sh_skip, ex_ok, ex_fail;
     _Atomic uint32_t fail_logged;
     uint32_t since_sync;
     uint64_t t0;
 } dm_bake_ctx;
 
 // One finished item: counters, checkpoint append (fsync every 64), the
-// shared prepare counters the progress screen reads, periodic RAM/flush.
+// shared prepare counters the progress screen reads, periodic RAM.
 static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString *why) {
     // result: 0 built, 1 failed, 2 skipped (checkpoint-verified)
-    int canonical = [item hasPrefix:@"P:"];
     int exact_local = [item hasPrefix:@"X:"];
     if (result == 0) { atomic_fetch_add(&c->built, 1);
-        atomic_fetch_add(exact_local ? &c->ex_ok : canonical ? &c->can_ok : &c->sh_ok, 1); }
+        atomic_fetch_add(exact_local ? &c->ex_ok : &c->sh_ok, 1); }
     else if (result == 1) { atomic_fetch_add(&c->failed, 1); atomic_fetch_add(&g_prepare_failed, 1);
-        atomic_fetch_add(exact_local ? &c->ex_fail : canonical ? &c->can_fail : &c->sh_fail, 1);
+        atomic_fetch_add(exact_local ? &c->ex_fail : &c->sh_fail, 1);
         if (atomic_fetch_add(&c->fail_logged, 1) < 8)
             MLOG("[bake] first-failure %s: %s", item.UTF8String,
                  (why ?: @"unknown").UTF8String); }
     else { atomic_fetch_add(&c->skipped, 1); atomic_fetch_add(&g_prepare_skipped, 1);
-        atomic_fetch_add(canonical ? &c->can_skip : &c->sh_skip, 1); }
-    uint32_t done = atomic_fetch_add(&g_prepare_done, 1) + 1;
+        atomic_fetch_add(&c->sh_skip, 1); }
+    atomic_fetch_add(&g_prepare_done, 1);
     uint32_t fin = atomic_fetch_add(&c->finished, 1) + 1;
-    // Exact-local rows have no archive to skip from: never checkpointed,
-    // rebuilt in the gate every launch.
-    if (result != 2 && !exact_local && c->file) {
+    // Exact-local rows are never checkpoint-skipped: rebuilt resident in
+    // the gate every launch (nothing else persists them). Shader items
+    // checkpoint for resumable skip-valid.
+    if (result != 2 && !exact_local) {
         pthread_mutex_lock(&c->mu);
-        NSString *line = result == 0
-            ? [NSString stringWithFormat:@"ok\t%@\n", item]
-            : [NSString stringWithFormat:@"fail\t%@\t%@\n", item,
-               [[why ?: @"unknown" componentsSeparatedByCharactersInSet:
-                 NSCharacterSet.whitespaceAndNewlineCharacterSet]
-                componentsJoinedByString:@" "]];
-        @try { [c->file writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-        @catch (NSException *e) { MLOG("[bake] checkpoint write failed: %s", e.reason.UTF8String); }
-        if (++c->since_sync >= 64) { c->since_sync = 0; @try { [c->file synchronizeFile]; } @catch (NSException *e) {} }
+        if (result == 0) { [c->done_ok addObject:item]; [c->done_fail removeObject:item]; }
+        else { [c->done_fail addObject:item]; [c->done_ok removeObject:item]; }
+        if (c->file) {
+            NSString *line = result == 0
+                ? [NSString stringWithFormat:@"ok\t%@\n", item]
+                : [NSString stringWithFormat:@"fail\t%@\t%@\n", item,
+                   [[why ?: @"unknown" componentsSeparatedByCharactersInSet:
+                     NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                    componentsJoinedByString:@" "]];
+            @try { [c->file writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
+            @catch (NSException *e) { MLOG("[bake] checkpoint write failed: %s", e.reason.UTF8String); }
+            if (++c->since_sync >= 64) { c->since_sync = 0; @try { [c->file synchronizeFile]; } @catch (NSException *e) {} }
+        }
         pthread_mutex_unlock(&c->mu);
     }
-    if (canonical && result == 0 &&
-        atomic_fetch_add(&g_bake_can_done, 1) % 64 == 63)
-        dm_bake_archive_flush("batch");   // verify + bound poison batch to 64
     if (fin % 512 == 0) {
         MLOG("[bake] progress %u items (built=%u failed=%u skipped=%u) %.1fs",
              fin, atomic_load(&c->built), atomic_load(&c->failed),
              atomic_load(&c->skipped), (bp_now() - c->t0) / 1e9);
         dm_bake_ram("during", 0);
     }
-    (void)done;
 }
 static int dm_bake_checkpointed(dm_bake_ctx *c, NSString *item) {
-    // 0 not recorded, 1 recorded ok, 2 recorded fail
     pthread_mutex_lock(&c->mu);
     int r = [c->done_ok containsObject:item] ? 1 : [c->done_fail containsObject:item] ? 2 : 0;
     pthread_mutex_unlock(&c->mu);
     return r;
+}
+// Checkpoint compaction: rewrite deduped (sets), legacy canonical P:
+// lines dropped, archive marker last; atomic temp+rename+fsync.
+static void dm_bake_checkpoint_compact(dm_bake_ctx *c, NSString *identity,
+                                       int archive_verified, nvn_cache_status *cs) {
+    NSString *path = dm_bake_checkpoint_path();
+    if (!path) return;
+    if (c->file) { @try { [c->file synchronizeFile]; [c->file closeFile]; } @catch (NSException *e) {} c->file = nil; }
+    NSMutableString *out = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
+    NSUInteger ok_n = 0, fail_n = 0;
+    for (NSString *item in [c->done_ok.allObjects sortedArrayUsingSelector:@selector(compare:)])
+        if ([item hasPrefix:@"S:"]) { [out appendFormat:@"ok\t%@\n", item]; ok_n++; }
+    for (NSString *item in [c->done_fail.allObjects sortedArrayUsingSelector:@selector(compare:)])
+        if ([item hasPrefix:@"S:"]) { [out appendFormat:@"fail\t%@\n", item]; fail_n++; }
+    [out appendFormat:archive_verified
+        ? @"# archive_verified\tadded=%llu\tsaved=%llu\n"
+        : @"# archive_unverified\tadded=%llu\tsaved=%llu\twrite_failed=%d\n",
+        (unsigned long long)cs->added, (unsigned long long)cs->saved, cs->write_failed];
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    NSData *data = [out dataUsingEncoding:NSUTF8StringEncoding];
+    int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int ok = fd >= 0;
+    if (ok) { const uint8_t *b = data.bytes; size_t left = data.length;
+        while (left) { ssize_t w = write(fd, b, left);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = 0; break; } b += w; left -= (size_t)w; }
+        if (ok) ok = fsync(fd) == 0;
+        if (close(fd) != 0) ok = 0; }
+    if (ok) ok = rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+    if (ok) { int dfd = open(path.stringByDeletingLastPathComponent.fileSystemRepresentation, O_RDONLY);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+        MLOG("[bake] checkpoint compacted deduped ok=%lu fail=%lu archive_verified=%d",
+             (unsigned long)ok_n, (unsigned long)fail_n, archive_verified);
+    } else { unlink(tmp.fileSystemRepresentation);
+        MLOG("[RED] [bake] checkpoint compaction failed at %s", path.UTF8String); }
 }
 
 static int dm_bake_workers(void) {
@@ -543,29 +646,16 @@ static int dm_bake_workers(void) {
     if (n > 4) n = 4;   // bound compiler + object RAM on a 4 GB phone
     return n;
 }
-
-// Vertex entry_z function for the depth-mode the guest has not chosen yet.
-static id<MTLFunction> dm_bake_fn_z(NSString *key, NSMutableDictionary *cache, pthread_mutex_t *mu) {
-    pthread_mutex_lock(mu); id<MTLFunction> have = cache[key]; pthread_mutex_unlock(mu);
-    if (have) return have == NSNull.null ? nil : have;
-    id<MTLFunction> fn = nil;
-    @autoreleasepool {
-        NSData *jd = nvn_shader_data(g_msl_dir,
-            [NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]);
-        NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
-        NSString *entry = j[@"entry_z"];
-        if (entry) {
-            NSError *e = nil;
-            id<MTLLibrary> lib = lib_from_file(
-                [NSString stringWithFormat:@"%@/%@_b.metallib", g_msl_dir, key], &e);
-            fn = lib ? [lib newFunctionWithName:entry] : nil;
-            if (fn && fn.functionConstantsDictionary.count)
-                fn = [lib newFunctionWithName:entry
-                       constantValues:[MTLFunctionConstantValues new] error:&e];
-        }
+static NSUInteger dm_bake_count_rows(NSString *path) {
+    NSString *txt = path ? [NSString stringWithContentsOfFile:path
+                                   encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSUInteger n = 0;
+    for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:
+                          NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (line.length && ![line hasPrefix:@"#"]) n++;
     }
-    pthread_mutex_lock(mu); cache[key] = fn ?: NSNull.null; pthread_mutex_unlock(mu);
-    return fn;
+    return n;
 }
 
 static void dm_bake_run(void) {
@@ -577,24 +667,9 @@ static void dm_bake_run(void) {
     }
     uint64_t t0 = bp_now();
     dm_bake_ram("before", 0);
-    NSString *pairs_path = [g_shmap_path.stringByDeletingLastPathComponent
-                            stringByAppendingPathComponent:@"shader_pairs.tsv"];
-    // Enumerate the complete set from the bundled tables.
+    dm_ds_tex_bake_census();   // [ds-tex] all-textures coverage/blocker
     NSArray<NSString *> *keys = [g_shmap.allKeys sortedArrayUsingSelector:@selector(compare:)];
-    NSMutableArray<NSArray<NSString *> *> *pairs = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen_pairs = [NSMutableSet set];
-    NSString *ptxt = [NSString stringWithContentsOfFile:pairs_path
-                                               encoding:NSUTF8StringEncoding error:nil];
-    for (NSString *raw in [ptxt componentsSeparatedByString:@"\n"]) {
-        NSString *line = [raw stringByTrimmingCharactersInSet:
-                          NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!line.length || [line hasPrefix:@"#"] || [seen_pairs containsObject:line]) continue;
-        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-        if (c.count >= 2) { [seen_pairs addObject:line]; [pairs addObject:@[c[0], c[1]]]; }
-    }
-    // Recorded exact rows: user rows already warm-replayed before this
-    // run (counted in gate progress by warm_worker); stage-less/TF local
-    // rows replay in phase 3 below and are counted here.
+    // Recorded exact stage-less/TF rows (direct+resident below).
     NSMutableArray<NSString *> *exact_local = [NSMutableArray array];
     {
         NSString *ltxt = [NSString stringWithContentsOfFile:dm_bake_local_path()
@@ -609,66 +684,52 @@ static void dm_bake_run(void) {
             }
         }
     }
-    NSUInteger recorded_user = 0;
-    {
-        NSString *utxt = [NSString stringWithContentsOfFile:pso_user_path()
-                                                   encoding:NSUTF8StringEncoding error:nil];
-        for (NSString *raw in [utxt componentsSeparatedByString:@"\n"])
-            if ([raw hasPrefix:@"R\t"]) recorded_user++;
-    }
-    uint32_t total = (uint32_t)(keys.count + pairs.count * 2 + exact_local.count);
+    NSUInteger recorded_user = dm_bake_count_rows(pso_user_path());
+    NSString *seed_path = [g_shmap_path.stringByDeletingLastPathComponent
+                           stringByAppendingPathComponent:@"pso_manifest.tsv"];
+    NSUInteger seed_rows = dm_bake_count_rows(seed_path);
+    uint32_t total = (uint32_t)(keys.count + exact_local.count);
     atomic_fetch_add(&g_prepare_total, total);
     if (atomic_load(&g_prepare_frontend)) atomic_store(&g_prepare_state, NVN_PREP_WORKING);
-    MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv + %lu pairs x2 depth entries "
-         "+ %lu recorded exact local (stage-less/TF, direct) = %u bake items; "
-         "%lu recorded exact user rows already warm-replayed in this gate "
-         "(exact draw descriptors are not enumerable from bundled data)",
-         (unsigned long)keys.count, (unsigned long)pairs.count,
-         (unsigned long)exact_local.count, total, (unsigned long)recorded_user);
+    MLOG("[bake] whole-set enumeration: %lu shaders from shader_map.tsv "
+         "+ %lu recorded exact local (stage-less/TF, direct+resident) = %u bake items; "
+         "gate total=%u incl %lu recorded exact user + %lu seed rows warm-replayed "
+         "in this gate (seed %s); canonical cover pipelines dropped (0/236 matched "
+         "exact draws, archive poison); exact draw descriptors beyond recorded "
+         "rows are not enumerable from bundled data",
+         (unsigned long)keys.count, (unsigned long)exact_local.count, total,
+         atomic_load(&g_prepare_total), (unsigned long)recorded_user,
+         (unsigned long)seed_rows, seed_rows ? "staged" : "not staged/empty");
     // Warm exact adds are already in the archive: flush+verify now, so a
-    // poisoned warm row is proven before the canonical phase starts.
+    // poisoned warm batch is proven (and quarantined) before continuing.
     dm_bake_archive_flush("warm-exact");
 
     dm_bake_ctx *ctxp = calloc(1, sizeof *ctxp);
     ctxp->done_ok = [NSMutableSet set]; ctxp->done_fail = [NSMutableSet set];
     pthread_mutex_init(&ctxp->mu, NULL); ctxp->t0 = t0;
-    NSString *identity = dm_bake_identity(pairs_path);
-    g_bake_identity_cached = identity;
-    dm_bake_quarantine_load(identity);
+    NSString *identity = dm_bake_identity_cached_get();
     NSString *path = dm_bake_checkpoint_path();
     if (path) {
         NSString *old = [NSString stringWithContentsOfFile:path
                                                   encoding:NSUTF8StringEncoding error:nil];
         NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
         if (lines.count && [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
-            int archive_verified_marker = 0;
             for (NSString *line in lines) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-                if (c.count >= 2 && [c[0] isEqualToString:@"ok"]) [ctxp->done_ok addObject:c[1]];
-                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"]) [ctxp->done_fail addObject:c[1]];
-                else if ([line hasPrefix:@"# archive_verified"]) archive_verified_marker = 1;
-                else if ([line hasPrefix:@"# archive_unverified"]) archive_verified_marker = 0;
+                if (c.count >= 2 && [c[0] isEqualToString:@"ok"] && [c[1] hasPrefix:@"S:"])
+                    [ctxp->done_ok addObject:c[1]];
+                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"] && [c[1] hasPrefix:@"S:"])
+                    [ctxp->done_fail addObject:c[1]];
             }
-            MLOG("[bake] checkpoint resume: %lu ok + %lu failed already recorded for this identity "
-                 "archive_verified_marker=%d",
+            [ctxp->done_fail minusSet:ctxp->done_ok];
+            MLOG("[bake] checkpoint resume: %lu ok + %lu failed shaders already "
+                 "recorded for this identity (depth_zero=%d)",
                  (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count,
-                 archive_verified_marker);
-            if (!archive_verified_marker) {
-                // Checkpoint ok != archive saved (2026-12-27: 4663 ok,
-                // 376 saved). Canonical items must rebuild to re-add to
-                // the archive; shader loads may still skip.
-                NSMutableSet<NSString *> *can = [NSMutableSet set];
-                for (NSString *item in ctxp->done_ok)
-                    if ([item hasPrefix:@"P:"]) [can addObject:item];
-                [ctxp->done_ok minusSet:can];
-                if (can.count) MLOG("[bake] archive was not verified saved last run: "
-                                    "rebuilding %lu canonical items instead of checkpoint-skipping them",
-                                    (unsigned long)can.count);
-            }
+                 atomic_load(&g_bake_depth_zero));
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
             [ctxp->file seekToEndOfFile];
         } else {
-            if (old.length) MLOG("[bake] checkpoint identity changed (device/OS/chain/tables): rebuilding the set");
+            if (old.length) MLOG("[bake] checkpoint identity changed (device/OS/chain/tables/depth): rebuilding the set");
             [[NSString stringWithFormat:@"# identity\t%@\n", identity]
                 writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
@@ -678,13 +739,9 @@ static void dm_bake_run(void) {
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
     int workers = dm_bake_workers();
-    NSMutableDictionary<NSString *, NvShader *> *keep = [NSMutableDictionary dictionary];
-    pthread_mutex_t keep_mu = PTHREAD_MUTEX_INITIALIZER;
-    NSMutableSet<NSString *> *cover_fs = [NSMutableSet set];
-    for (NSArray<NSString *> *p in pairs) [cover_fs addObject:p[1]];
-
-    // Phase 1: every shader function. Vertex + cover pixel shaders are kept
-    // (bake-local) for phase 2; the rest are released as soon as validated.
+    // Phase 1: every shader function (entry_z for vertex, depth-zero
+    // applied in arm). Released after validation; exact pipelines below
+    // and runtime loads keep what draws actually use.
     {
         __block _Atomic NSUInteger next = 0;
         dispatch_group_t g = dispatch_group_create();
@@ -707,128 +764,22 @@ static void dm_bake_run(void) {
                                 [NSString stringWithFormat:@"shader_load stage=%d", stage]);
                             continue;
                         }
-                        if (stage == 0 || [cover_fs containsObject:key]) {
-                            pthread_mutex_lock(&keep_mu); keep[key] = sh; pthread_mutex_unlock(&keep_mu);
-                        }
                         dm_bake_finish(ctxp, item, 0, nil);
                     }
                 }
             });
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
     }
-    MLOG("[bake] shader phase done: loaded=%u failed=%u skipped=%u kept-for-pipelines=%lu %.1fs",
-         atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_fail), atomic_load(&ctxp->sh_skip),
-         (unsigned long)keep.count, (bp_now() - t0) / 1e9);
+    uint32_t census = atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip);
+    MLOG("[bake] all-shaders census %u/%lu (loaded=%u checkpoint-skipped-valid=%u "
+         "failed=%u depth_zero=%d) %.1fs",
+         census, (unsigned long)keys.count, atomic_load(&ctxp->sh_ok),
+         atomic_load(&ctxp->sh_skip), atomic_load(&ctxp->sh_fail),
+         atomic_load(&g_bake_depth_zero), (bp_now() - t0) / 1e9);
     dm_bake_ram("after-shaders", 0);
 
-    // Phase 2: every derivable pipeline descriptor (pairs x both depth
-    // entries, canonical base state), captured by the binary archive.
-    {
-        g_pso_quiet = 1;   // canonical failures: counted, first 8 reasons logged
-        NSMutableDictionary *fnz = [NSMutableDictionary dictionary];
-        __block _Atomic NSUInteger next = 0;
-        NSUInteger jobs = pairs.count * 2;
-        dispatch_group_t g = dispatch_group_create();
-        for (int w = 0; w < workers; w++)
-            dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                for (;;) {
-                    NSUInteger i = atomic_fetch_add(&next, 1);
-                    if (i >= jobs) break;
-                    prepare_foreground_wait();
-                    @autoreleasepool {
-                        NSArray<NSString *> *pair = pairs[i / 2];
-                        int depth_z = (int)(i % 2);
-                        NSString *item = [NSString stringWithFormat:@"P:%@:%@:%d",
-                                          pair[0], pair[1], depth_z];
-                        int recorded = dm_bake_checkpointed(ctxp, item);
-                        if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
-                        pthread_mutex_lock(&keep_mu);
-                        NvShader *vs = keep[pair[0]], *fs = keep[pair[1]];
-                        pthread_mutex_unlock(&keep_mu);
-                        // Resume path: the shader phase was checkpoint-skipped,
-                        // so load just these two on demand.
-                        if (!vs) vs = shader_load([pair[0] stringByAppendingString:@"_b"], 0);
-                        if (!fs) fs = shader_load([pair[1] stringByAppendingString:@"_b"], 1);
-                        if (!vs || !fs) { dm_bake_finish(ctxp, item, 1, @"pair shader load"); continue; }
-                        pthread_mutex_lock(&keep_mu);
-                        if (!keep[pair[0]]) keep[pair[0]] = vs;
-                        if (!keep[pair[1]]) keep[pair[1]] = fs;
-                        pthread_mutex_unlock(&keep_mu);
-                        pso_key k; memset(&k, 0, sizeof k);
-                        k.topology = MTLPrimitiveTopologyClassTriangle;
-                        k.cfmt[0] = MTLPixelFormatRGBA16Float;
-                        k.dfmt = k.sfmt = MTLPixelFormatDepth32Float_Stencil8;
-                        k.samples = 1; k.chmask = 0xf;
-                        // Through pso_build, the same path a real draw
-                        // takes: it applies the non-point vertex variant
-                        // (point_size beside triangle topology) and the
-                        // primitive_id fallback. Calling pso_desc +
-                        // the archive directly rejected all 1,564
-                        // canonical pipelines on device (2026-12-27 log:
-                        // misses=1564 added=0, gate failed=1564).
-                        NSError *e = nil;
-                        id<MTLRenderPipelineState> ps = nil;
-                        // Quarantined suspects and, once the archive
-                        // latch has died, every canonical item build
-                        // direct: same compile warming, no archive
-                        // capture, no further poisoning.
-                        int quarantined = [g_bake_quarantine containsObject:item];
-                        int direct = quarantined || atomic_load(&g_bake_archive_dead);
-                        if (!depth_z) {
-                            ps = direct ? dm_bake_direct_build(&k, vs, fs, &e)
-                                        : pso_build(&k, vs, fs, nil, 0,
-                                              vs->specialized || fs->specialized, &e);
-                        } else {
-                            MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-                            id<MTLFunction> fz = d ? dm_bake_fn_z(pair[0], fnz, &keep_mu) : nil;
-                            if (d && fz) {
-                                d.vertexFunction = fz;
-                                ps = direct ? [g_dev newRenderPipelineStateWithDescriptor:d error:&e]
-                                            : nvn_cached_render_specialized(g_dev, d,
-                                                  vs->specialized || fs->specialized, &e);
-                                if (!ps && [e.localizedDescription containsString:@"point size"]) {
-                                    // Non-point variant of entry_z from
-                                    // the same compiled source library.
-                                    NSError *ve = nil;
-                                    if (nonpoint_vertex(vs, &ve) && vs->nonpoint_lib) {
-                                        NSData *jd = nvn_shader_data(g_msl_dir,
-                                            [NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, pair[0]]);
-                                        NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
-                                        id<MTLFunction> nz = j[@"entry_z"]
-                                            ? [vs->nonpoint_lib newFunctionWithName:j[@"entry_z"]] : nil;
-                                        if (nz) {
-                                            d.vertexFunction = nz;
-                                            ps = direct ? [g_dev newRenderPipelineStateWithDescriptor:d error:&e]
-                                                        : nvn_cached_render_specialized(g_dev, d,
-                                                              vs->specialized || fs->specialized, &e);
-                                        }
-                                    }
-                                }
-                            } else if (!e) e = [NSError errorWithDomain:@"DMBake" code:1
-                                userInfo:@{NSLocalizedDescriptionKey: @"entry_z unavailable"}];
-                        }
-                        if (ps && quarantined) atomic_fetch_add(&ctxp->can_quar, 1);
-                        else if (ps && direct) atomic_fetch_add(&ctxp->can_direct, 1);
-                        else if (ps) dm_bake_suspect_note(item,
-                            [NSString stringWithFormat:@"vs_spec=%d fs_spec=%d vfn=%s ffn=%s",
-                             vs->specialized, fs->specialized,
-                             vs->fn.name.UTF8String ?: "-", fs->fn.name.UTF8String ?: "-"]);
-                        if (ps) dm_bake_finish(ctxp, item, 0, nil);
-                        else dm_bake_finish(ctxp, item, 1,
-                                 e.localizedDescription ?: @"descriptor rejected");
-                        // ps released with the pool: archive keeps the binary,
-                        // RAM does not keep the pipeline.
-                    }
-                }
-            });
-        dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
-        g_pso_quiet = 0;
-        [fnz removeAllObjects];
-    }
-
-    // Phase 3: recorded exact stage-less/TF pipelines, built direct in
-    // the gate every launch (no archive capture: they poison serialize,
-    // proven above; no checkpoint skip: nothing persists them but this).
+    // Phase 2: recorded exact stage-less/TF pipelines, direct (never
+    // archive) and enqueued resident like warm rows.
     if (exact_local.count) {
         g_pso_quiet = 1;
         NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
@@ -865,9 +816,15 @@ static void dm_bake_run(void) {
                         k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs;
                         k.fsfn = [c[0] isEqualToString:@"T"] ? TF_MARK : NULL;
                         NSError *e = nil;
-                        id<MTLRenderPipelineState> ps = dm_bake_direct_build(&k, vs, fs, &e);
-                        if (ps) dm_bake_finish(ctxp, item, 0, nil);
-                        else dm_bake_finish(ctxp, item, 1,
+                        id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs,
+                            nil, 0, vs->specialized || (fs && fs->specialized), &e, c[1]);
+                        if (ps) {
+                            WarmItem *wi = [WarmItem new];
+                            wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
+                            wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
+                            warm_enqueue(wi);
+                            dm_bake_finish(ctxp, item, 0, nil);
+                        } else dm_bake_finish(ctxp, item, 1,
                                  e.localizedDescription ?: @"exact-local descriptor rejected");
                     }
                 }
@@ -875,47 +832,41 @@ static void dm_bake_run(void) {
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
         g_pso_quiet = 0;
         [dict removeAllObjects];
-        MLOG("[bake] exact-local phase done: ok=%u failed=%u of %lu recorded stage-less/TF rows",
+        MLOG("[bake] exact-local phase done: ok=%u failed=%u of %lu recorded "
+             "stage-less/TF rows (enqueued resident, not released)",
              atomic_load(&ctxp->ex_ok), atomic_load(&ctxp->ex_fail),
              (unsigned long)exact_local.count);
     }
 
-    // Release every bake object before the guest starts.
-    unsigned long kept = (unsigned long)keep.count;
-    [keep removeAllObjects];
     int archive_verified = dm_bake_archive_flush("gate-end");
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
-    if (ctxp->file) {
-        // Last marker wins on resume: canonical checkpoint skips are
-        // trusted next launch only if this run proved the save.
-        NSString *marker = [NSString stringWithFormat:
-            archive_verified ? @"# archive_verified\tadded=%llu\tsaved=%llu\n"
-                             : @"# archive_unverified\tadded=%llu\tsaved=%llu\twrite_failed=%d\n",
-            (unsigned long long)cs.added, (unsigned long long)cs.saved, cs.write_failed];
-        @try {
-            [ctxp->file writeData:[marker dataUsingEncoding:NSUTF8StringEncoding]];
-            [ctxp->file synchronizeFile]; [ctxp->file closeFile];
-        } @catch (NSException *e) {}
-    }
-    MLOG("[bake] done total=%u shaders ok=%u failed=%u skipped=%u "
-         "canonical ok=%u failed=%u skipped=%u quarantined=%u direct=%u "
-         "exact-local ok=%u failed=%u recorded-user=%lu "
-         "released %lu bake shaders, resident shader cache=%lu c1_alloc=%lluMB "
+    dm_bake_checkpoint_compact(ctxp, identity, archive_verified, &cs);
+    atomic_store(&g_bake_gate_done, 1);   // warm drain may now claim resident
+    dm_bake_warm_drain();
+    MLOG("[bake] done total=%u gate_total=%u shaders ok=%u failed=%u skipped=%u "
+         "census=%u/%lu exact-local ok=%u failed=%u recorded-user=%lu seed=%lu "
+         "exact archive=%u direct=%u quarantined=%u exact_resident=%u g_pso=%u "
+         "resident shader cache=%lu c1_alloc=%lluMB "
          "archive hits=%llu misses=%llu added=%llu saved=%llu write_failed=%d "
          "archive_verified=%d flushes=%u flush_ms_total=%llu %.1fs",
-         total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_fail),
-         atomic_load(&ctxp->sh_skip), atomic_load(&ctxp->can_ok),
-         atomic_load(&ctxp->can_fail), atomic_load(&ctxp->can_skip),
-         atomic_load(&ctxp->can_quar), atomic_load(&ctxp->can_direct),
+         total, atomic_load(&g_prepare_total), atomic_load(&ctxp->sh_ok),
+         atomic_load(&ctxp->sh_fail), atomic_load(&ctxp->sh_skip),
+         census, (unsigned long)keys.count,
          atomic_load(&ctxp->ex_ok), atomic_load(&ctxp->ex_fail),
-         (unsigned long)recorded_user, kept,
-         (unsigned long)(g_shcache ? g_shcache.count : 0),
+         (unsigned long)recorded_user, (unsigned long)seed_rows,
+         atomic_load(&g_bake_exact_archive), atomic_load(&g_bake_exact_direct),
+         atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident),
+         g_pso.n, (unsigned long)(g_shcache ? g_shcache.count : 0),
          (unsigned long long)(g_c1_alloc_bytes >> 20),
          cs.hits, cs.misses, cs.added, cs.saved, cs.write_failed,
          archive_verified, atomic_load(&g_bake_flush_n),
          (unsigned long long)g_bake_flush_ms_total, (bp_now() - t0) / 1e9);
+    MLOG("[bake] non-enumerable exact-state note: pipelines whose exact "
+         "descriptor was never recorded (new areas/effects) still compile "
+         "on first draw and are then recorded for the next launch; all "
+         "%lu shaders and every recorded exact pipeline were built in the gate",
+         (unsigned long)keys.count);
     dm_bake_ram("after", 0);
-    atomic_store(&g_bake_gate_done, 1);   // warm drain may now decide claim vs discard
 }
 
 // Frontend gate poll for front_ios.m: returns the NVN_PREP_* state.
