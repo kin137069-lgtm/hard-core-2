@@ -730,7 +730,7 @@ static int dm_ds_tex_reupload_skip(NvPkg *pk, const tex_t *t) {
         // pk->tex proves it landed (commit its hash); the same
         // pk->tex proves pkg_upload returned nil and the old texture
         // was kept (discard, never skip against it).
-        if ((const void *)pk->tex != e->pending_tex) e->hash = e->pending_hash;
+        if ((__bridge const void *)pk->tex != e->pending_tex) e->hash = e->pending_hash;
         e->pending = 0; e->pending_tex = NULL;
     }
     if (!e->hash) { ds_tex_census_maybe(); return 0; }
@@ -757,7 +757,7 @@ static int dm_ds_tex_reupload_skip(NvPkg *pk, const tex_t *t) {
     // repeats); only the pk->tex change at the next candidate
     // commits this hash (audit v16).
     e->pending = 1; e->pending_hash = h;
-    e->pending_tex = (const void *)pk->tex;
+    e->pending_tex = (__bridge const void *)pk->tex;
     if (e->changed_streak < 1000000) e->changed_streak++;
     ds_tex_census_maybe();
     return 0;
