@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 12
+OVERLAY_VERSION = 13
 
 
 def say(message):
@@ -183,12 +183,16 @@ def classic_engine(cache):
             # Controls: dm_ds_touch.inc inside DmGamepad (DM_DS_TOUCH=0 =
             # stock pad exactly). Logs: dm_ds_log.inc ([ds] per 300
             # frames, [ds-spike] 1/s, [ds-black]; DM_DS_LOG=0 off).
-            # Black: profile render_cond on (conditional clears were
-            # drawn anyway; same mechanism that blacked TotK/ACNH scenes
-            # in the profile README) + primitive_id-free fragment entry
-            # main0_p retried only when Metal rejects [[primitive_id]]
-            # (A13; the failing pass is one fullscreen primitive writing
-            # a 320x180 image, so primitive_id is identically 0 there).
+            # Black: profile render_cond on + AO primitive-id emulation
+            # (overlay v13): c1d0b7f1 writes 320x180x4 image layer =
+            # primitive_id over four fullscreen triangles (VS c9a3b872
+            # vid%3); A13 rejects [[primitive_id]], constant 0 emptied
+            # layers 1-3 (Video_91 worse). Translator emits main0_q
+            # (layer = dm_prim [[buffer(28)]]), host retries pipeline
+            # with it only on primitive_id rejection, draw splits
+            # 12 verts into 4x3 subdraws with dm_prim=k, attachment
+            # store DontCare when image-only prim-emu, no raster write.
+            # DM_DS_PRIM=0 = v12 missing pass exactly.
             # 60 fps: cuts BAKED into main.patched.bin (inputs-v2). Runtime
             # write crashed SIGBUS on signed TEXT (2026-12-27 device log);
             # hle_fpslock tick is verify/log only, never writes.
@@ -262,10 +266,10 @@ def classic_engine(cache):
                     '                    g_rc_skip = would_skip && !rc_always_draw();\n'
                     '                    dm_ds_cond_note(would_skip, known);\n'
                     '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,')
-            # primitive_id fallback entry (main0_p, built by dmsh_build below)
+            # primitive-id emulation entry (main0_q via entry_p, dmsh_build below)
             replace(legacy_renderer,
                     '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u;',
-                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u, fn_p;')
+                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u, fn_p; _Atomic int prim_emu;')
             replace(legacy_renderer,
                     '        if (j[@"entry_u"]) {',
                     '        if (j[@"entry_p"]) o->fn_p = [lib newFunctionWithName:j[@"entry_p"]];\n'
@@ -274,24 +278,88 @@ def classic_engine(cache):
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {',
                     'static int g_pso_quiet;   // bake canonical phase: failures counted + first 8 logged there, not one RED line each\n'
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {')
-            # UNDO 2026-12-27 (Video_91, black worse): the main0_p
-            # primitive_id:=0 retry is removed exactly. Repo docs
-            # (docs/reference/rendering.md, primitive_id entry) prove
-            # this game writes the AO image layer from primitive ID
-            # across four triangles, so :=0 emptied layers 1-3 and
-            # blacked the scene worse than the missing pass (Video_89
-            # under-lit but visible). No retry: pipeline rejected on
-            # A13, pass missing, [ds-black] logs it. Proper fix needs
-            # per-primitive layer emulation, not a constant.
+            # AO prim-emu pipeline retry (v13): only on a
+            # primitive_id rejection of the plain fragment entry,
+            # rebuild the same descriptor with main0_q (fn_p).
             replace(legacy_renderer,
                     '    if (!ps) MLOG("[RED] Pipeline descriptor rejected',
-                    '    if (!ps && fs && [why containsString:@"primitive_id"]) MLOG("[ds-black] primitive_id pipeline rejected, main0_p retry UNDONE (layer=primitive_id over four triangles; constant 0 emptied AO layers 1-3, Video_91) vs=%s fs=%s topology=%u", vs->key, fs->key, k->topology);\n'
+                    '    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && d.fragmentFunction == fs->fn && [why containsString:@"primitive_id"]) {\n'
+                    '        d.fragmentFunction = fs->fn_p;   // main0_q: layer = dm_prim [[buffer(28)]]\n'
+                    '        NSError *retry = nil;\n'
+                    '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);\n'
+                    '        if (ps) { atomic_store(&fs->prim_emu, 1); if (error) *error = nil;\n'
+                    '            static _Atomic int noted; if (!atomic_exchange(&noted, 1)) MLOG("[ds-black] prim_emu first pipeline vs=%s fs=%s topology=%u entry=main0_q buffer=28", vs->key, fs->key, k->topology);\n'
+                    '        } else if (error) *error = retry;\n'
+                    '    }\n'
+                    '    if (!ps && fs && [why containsString:@"primitive_id"]) MLOG("[ds-black] primitive_id pipeline rejected prim_emu_on=%d fn_p=%d vs=%s fs=%s topology=%u", dm_ds_prim_on(), fs->fn_p != nil, vs->key, fs->key, k->topology);\n'
                     '    if (!ps && !g_pso_quiet) MLOG("[RED] Pipeline descriptor rejected')
+            # AO prim-emu attachment store + draw split (v13).
+            # sd_att gains imgw (image write) separate from wrote
+            # (raster write): an image-only prim-emu pass must not
+            # store its attachment tile over the image result.
+            replace(legacy_renderer,
+                    'typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, state, ridx, drawn, why, load, wrote, wwhy; const char *wkey; int wslot; } sd_att;',
+                    'typedef struct { uint64_t ser, bytes; uint32_t lv, sl; int idx; uint8_t depth, state, ridx, drawn, why, load, wrote, wwhy, imgw, primemu; const char *wkey; int wslot; } sd_att;')
+            replace(legacy_renderer,
+                    '    gpu_tex_mark_program_images(pr);\n    if (!tbdr_on()) {',
+                    '    gpu_tex_mark_program_images(pr);\n'
+                    '    int dm_primemu_draw = pr && pr->sh[1] && atomic_load(&pr->sh[1]->prim_emu);\n'
+                    '    if (dm_primemu_draw) {   // imgw separate from raster wrote, even with TBDR off\n'
+                    '        int iw = 0; uint32_t cmask = pr->sh[1]->rf.color_mask;\n'
+                    '        for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;\n'
+                    '            for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG && sh->rf.b[i].rw) iw = 1; }\n'
+                    '        for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i]; t->primemu = 1; if (iw) t->imgw = 1;\n'
+                    '            if (t->depth == 0 && t->idx >= 0 && (((S.chmask.mask >> (4 * t->idx)) & 0xf) || (cmask >> t->idx & 1))) t->wrote = 1;\n'
+                    '            else if (t->depth == 1 && S.ds.dw) t->wrote = 1;\n'
+                    '            else if (t->depth == 2 && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) t->wrote = 1; }\n'
+                    '    }\n'
+                    '    if (!tbdr_on()) {')
+            replace(legacy_renderer,
+                    '        if (image_write) { t->wrote = 1; t->wwhy = 1; }',
+                    '        if (image_write && dm_primemu_draw) { t->primemu = 1; t->imgw = 1; }   // image-only: not a raster write\n'
+                    '        else if (image_write) { t->wrote = 1; t->wwhy = 1; }')
+            replace(legacy_renderer,
+                    '        for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i];\n'
+                    '            if (t->depth == 1) [g_enc setDepthStoreAction:MTLStoreActionStore]; else if (t->depth == 2) [g_enc setStencilStoreAction:MTLStoreActionStore]; else [g_enc setColorStoreAction:MTLStoreActionStore atIndex:(NSUInteger)t->idx]; }',
+                    '        for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i];\n'
+                    '            int prim_dc = t->primemu && t->imgw && !t->wrote;   // image-only prim-emu: tile store would clobber image\n'
+                    '            if (t->primemu) dm_ds_store_note(t->idx, t->depth, t->imgw, t->wrote, prim_dc);\n'
+                    '            MTLStoreAction sa = prim_dc ? MTLStoreActionDontCare : MTLStoreActionStore;\n'
+                    '            if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx]; }')
+            replace(legacy_renderer,
+                    '        int dead = t->state == 2 || udc_dead || xvdead; MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;',
+                    '        int prim_dc = t->primemu && t->imgw && !t->wrote;\n'
+                    '        if (t->primemu) dm_ds_store_note(t->idx, t->depth, t->imgw, t->wrote, prim_dc);\n'
+                    '        int dead = t->state == 2 || udc_dead || xvdead || prim_dc; MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;')
+            # Layer 0 bound for every prim-emu draw (gate-fail and
+            # indexed/indirect fallthrough), split overrides per k.
+            replace(legacy_renderer,
+                    '    if (pr->sh[1] && pr->sh[1]->zero_image_variant) [en setFragmentBytes:g_zero_image_layout length:sizeof g_zero_image_layout atIndex:29];',
+                    '    if (pr->sh[1] && pr->sh[1]->zero_image_variant) [en setFragmentBytes:g_zero_image_layout length:sizeof g_zero_image_layout atIndex:29];\n'
+                    '    if (pr->sh[1] && atomic_load(&pr->sh[1]->prim_emu)) { uint32_t dm_prim0 = 0; [en setFragmentBytes:&dm_prim0 length:sizeof dm_prim0 atIndex:28]; }')
+            replace(legacy_renderer,
+                    '    } else if (dw) {\n'
+                    '        if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);\n'
+                    '        else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);',
+                    '    } else if (dw && pr->sh[1] && atomic_load(&pr->sh[1]->prim_emu)) {\n'
+                    '        if (!dw->ind && prim == 4 && dw->count == 12 && dw->instances <= 1 && !dw->base_instance) {\n'
+                    '            static int noted; if (!noted++) MLOG("[ds-black] prim_emu first draw vs=%s fs=%s prim=%d first=%d count=%d instances=%d base_instance=%d ind=%#llx target=%lux%lu cfmt=%u topology=%u split=4x3", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1]->key, prim, dw->first, dw->count, dw->instances, dw->base_instance, (unsigned long long)dw->ind, (unsigned long)tw, (unsigned long)th, g_pass.cfmt[0], (unsigned)mp);\n'
+                    '            for (uint32_t k = 0; k < 4; k++) { [en setFragmentBytes:&k length:sizeof k atIndex:28]; enc_r_draw(en, mp, dw->first + 3 * k, 3); }\n'
+                    '            dm_prim_subdraws += 4;\n'
+                    '        } else {   // gate fail: layer 0 already bound, draw whole\n'
+                    '            dm_prim_gate_rejects++;\n'
+                    '            static int rej; if (rej++ < 8) MLOG("[ds-black] prim_emu gate reject vs=%s fs=%s prim=%d first=%d count=%d instances=%d base_instance=%d ind=%#llx target=%lux%lu fallthrough=layer0", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1]->key, prim, dw->first, dw->count, dw->instances, dw->base_instance, (unsigned long long)dw->ind, (unsigned long)tw, (unsigned long)th);\n'
+                    '            if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);\n'
+                    '            else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);\n'
+                    '        }\n'
+                    '    } else if (dw) {\n'
+                    '        if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);\n'
+                    '        else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);')
             replace(legacy_renderer,
                     '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null);',
                     '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String);\n'
                     '        dm_ds_black_note("pipeline", e.localizedDescription.UTF8String);\n'
-                    '        MLOG("[ds-black] pass=%llu target=%ux%u fmt=%u topology=%u vs=%s fs=%s exposure=unknown(not host state) cond_skip=%llu cond_draw=%llu cond_unknown=%llu prim_layer_note=AO-image-320x180x4-layer-from-primitive_id", (unsigned long long)g_pass.serial, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, k.cfmt[0], k.topology, vs->key, fs ? fs->key : "-", (unsigned long long)ds_cond_skip, (unsigned long long)ds_cond_draw, (unsigned long long)ds_cond_unknown);\n'
+                    '        MLOG("[ds-black] pass=%llu target=%ux%u fmt=%u topology=%u vs=%s fs=%s exposure=unknown(not host state) cond_skip=%llu cond_draw=%llu cond_unknown=%llu prim_layer_note=AO-image-320x180x4-layer-from-primitive_id prim_emu=main0_q-split4x3", (unsigned long long)g_pass.serial, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, k.cfmt[0], k.topology, vs->key, fs ? fs->key : "-", (unsigned long long)ds_cond_skip, (unsigned long long)ds_cond_draw, (unsigned long long)ds_cond_unknown);\n'
                     '        hm_put_id(&g_pso_fail, &k, NSNull.null);')
             # Conditional rendering for this title (profile key, see
             # dm/games/README.md render_cond: without it conditional
@@ -351,21 +419,23 @@ def classic_engine(cache):
                     'void dm_fps_lock_tick(void) {\n    ds_fps_tick();\n    witcher_fps_tick();')
             replace('dm/host/hle_fpslock.c', '#include <mach/mach.h>',
                     '#include <mach/mach.h>\n#include <libkern/OSCacheControl.h>')
-            # Translator: primitive_id-free fragment entry main0_p
+            # Translator: primitive-id emulation entry main0_q (rename
+            # from main0_p busts the pipeline archive identity)
             replace('dm/gfx/tools/dmsh_build.py', 'def fs_dual(src):',
-                    'def fs_primitive(src):\n'
-                    '    """A primitive_id-free copy of a fragment main0 as main0_p, with\n'
-                    '    primitive_id := 0. Apple A13 rejects [[primitive_id]] in a\n'
-                    '    fragment function at pipeline creation; the host retries with\n'
-                    '    this entry only on that rejection. Exact for a\n'
-                    '    single-primitive (fullscreen) pass, which is the pass that\n'
-                    '    failed on device (Dark Souls 320x180 image pass). Returns the\n'
-                    '    extra source or None when the form is not recognised."""\n'
+                    'def fs_prim_emu(src):\n'
+                    '    """A primitive_id-free copy of fragment main0 as main0_q, with\n'
+                    '    primitive_id := dm_prim, a host-supplied constant uint at\n'
+                    '    [[buffer(28)]]. A13 rejects [[primitive_id]]; the host\n'
+                    '    retries only on that rejection and splits the 4-triangle\n'
+                    '    AO draw into 4 subdraws with dm_prim = layer 0..3 (the\n'
+                    '    shader writes image layer = primitive_id, c15[14+prim],\n'
+                    '    c15[10+(prim&3)]). Returns extra source or None."""\n'
                     '    if "[[primitive_id]]" not in src: return None\n'
-                    '    print("fs_primitive: primitive_id present, form:", src[max(0,src.find("[[primitive_id]]")-120):src.find("[[primitive_id]]")+40].replace(chr(10)," | "))\n'
+                    '    if "[[buffer(28)]]" in src: return None\n'
+                    '    print("fs_prim_emu: primitive_id present, form:", src[max(0,src.find("[[primitive_id]]")-120):src.find("[[primitive_id]]")+40].replace(chr(10)," | "))\n'
                     '    m = re.search(r"^.*\\bfragment\\s+\\w+\\s+main0\\s*\\(", src, re.M)\n'
                     '    if not m: return None\n'
-                    '    body = re.sub(r"\\bmain0\\s*\\(", "main0_p(", src[m.start():], count=1)\n'
+                    '    body = re.sub(r"\\bmain0\\s*\\(", "main0_q(", src[m.start():], count=1)\n'
                     '    struct_p = ""\n'
                     '    pm = re.search(r"\\b(?:uint|int)\\s+(\\w+)\\s*\\[\\[primitive_id\\]\\]", body)\n'
                     '    if pm:\n'
@@ -386,15 +456,25 @@ def classic_engine(cache):
                     '        body = re.sub(r"\\b" + st.group(1) + r"\\b", st.group(1) + "_p", body, count=1)\n'
                     '        body = re.sub(r"\\b\\w+\\." + name + r"\\b", name, body)\n'
                     '        if "[[primitive_id]]" in body: return None\n'
-                    '    i = body.find("{")\n'
+                    '    sig = body.find("("); depth = 0; end = -1\n'
+                    '    for j in range(sig, len(body)):\n'
+                    '        if body[j] == "(": depth += 1\n'
+                    '        elif body[j] == ")":\n'
+                    '            depth -= 1\n'
+                    '            if depth == 0: end = j; break\n'
+                    '    if end < 0: return None\n'
+                    '    pname = "dm_prim" if name != "dm_prim" else "dm_prim_in"\n'
+                    '    sep = "" if not body[sig + 1:end].strip() else ", "\n'
+                    '    body = body[:end] + sep + f"constant uint &{pname} [[buffer(28)]]" + body[end:]\n'
+                    '    i = body.find("{", end)\n'
                     '    if i < 0: return None\n'
-                    '    body = body[:i + 1] + f"\\n    uint {name} = 0;   // main0_p: primitive_id-free (A13)" + body[i + 1:]\n'
+                    '    body = body[:i + 1] + f"\\n    uint {name} = {pname};   // main0_q: prim_emu layer (A13)" + body[i + 1:]\n'
                     '    return "\\n" + struct_p + body\n'
                     '\n'
                     'def fs_dual(src):')
             replace('dm/gfx/tools/dmsh_build.py',
                     "    fu, fmask = fs_uint(src) if j['stage'] == 'ps' else (None, 0)",
-                    "    fp = fs_primitive(src) if j['stage'] == 'ps' else None   # primitive_id-free entry (see fs_primitive)\n"
+                    "    fp = fs_prim_emu(src) if j['stage'] == 'ps' else None   # prim-emu entry main0_q (see fs_prim_emu)\n"
                     "    fu, fmask = fs_uint(src) if j['stage'] == 'ps' else (None, 0)")
             replace('dm/gfx/tools/dmsh_build.py',
                     "    if fu or fd: plain = src; open(msl, 'w').write((fu or src) + (fd or ''))",
@@ -407,7 +487,7 @@ def classic_engine(cache):
                     "        open(msl, 'w').write(plain); lay = fu = fd = fp = None")
             replace('dm/gfx/tools/dmsh_build.py',
                     "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}),",
-                    "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_p': 'main0_p'} if fp else {}),")
+                    "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_p': 'main0_q'} if fp else {}),")
             # Unified deep log (Hamza 2026-12-27: all logs in ONE
             # place, deeper, log everything). Documents/log.txt is
             # append-only across sessions with a session header;
@@ -482,7 +562,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-crashfix overlay=11 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-cambao overlay=13 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

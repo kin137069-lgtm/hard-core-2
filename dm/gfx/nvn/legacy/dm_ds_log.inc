@@ -21,6 +21,23 @@ __attribute__((weak)) extern volatile uint64_t dm_ds_input_presses;
 __attribute__((weak)) extern volatile uint64_t dm_ds_cam_drags;
 __attribute__((weak)) extern volatile uint64_t dm_ds_cam_moves, dm_ds_cam_lat_us_total, dm_ds_cam_lat_us_max;
 __attribute__((weak)) extern volatile int32_t dm_ds_cam_rx_now, dm_ds_cam_ry_now;
+__attribute__((weak)) extern volatile int64_t dm_ds_cam_drain_dx_milli, dm_ds_cam_drain_dy_milli;
+__attribute__((weak)) extern volatile int32_t dm_ds_cam_rem_x_milli, dm_ds_cam_rem_y_milli;
+// Primitive-id emulation (overlay v13): DM_DS_PRIM=1 default; 0 =
+// v12 exactly (pipeline rejected on A13, AO pass missing).
+static uint64_t dm_prim_subdraws, dm_prim_gate_rejects;
+static int dm_ds_prim_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_DS_PRIM"); on = !(e && !strcmp(e, "0"));
+        MLOG("[ds-black] prim_emu %s (DM_DS_PRIM=%s; main0_q buffer28 layer=primitive_id split 4x3)",
+             on ? "on" : "OFF v12-missing-pass", e ?: "1-default"); }
+    return on;
+}
+static void dm_ds_store_note(int idx, int depth, int imgw, int wrote, int dontcare) {
+    static int n;
+    if (n++ < 8) MLOG("[ds-black] store decision idx=%d depth=%d prim_emu=1 imgw=%d raster_wrote=%d store=%s",
+                      idx, depth, imgw, wrote, dontcare ? "DontCare" : "Store");
+}
 
 static int dm_ds_log_on(void) {
     static int on = -1;
@@ -33,6 +50,8 @@ static uint64_t ds_last_frame_ns, ds_frame_seen;
 static uint64_t ds_spikes, ds_last_spike_log_ns;
 static uint64_t ds_prev_draw, ds_prev_hit, ds_prev_miss, ds_prev_added;
 static uint64_t ds_prev_samples, ds_prev_presses, ds_prev_drags, ds_prev_cam_moves, ds_prev_cam_lat;
+static int64_t ds_prev_drain_dx, ds_prev_drain_dy;
+static uint64_t ds_prev_prim_sub, ds_prev_prim_rej;
 static uint64_t ds_first_fail_ns, ds_first_gameplay_ns, ds_prim_fails;
 static uint64_t ds_cond_unknown;   // ds_cond_skip/draw declared at the mtl_set_frame hook
 static uint64_t ds_prev_cond_skip, ds_prev_cond_draw;
@@ -123,6 +142,7 @@ static void dm_ds_log_frame(uint64_t frame) {
 // Per-300-frames summary (mtl_mem_stat overlay hook, before its own
 // low-frequency early return).
 static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) {
+    dm_ds_prim_on();   // log toggle once early
     if (!dm_ds_log_on()) return;
     uint32_t sorted[DS_FT_RING]; int n = 0;
     for (int i = 0; i < DS_FT_RING; i++) if (ds_ft_us[i]) sorted[n++] = ds_ft_us[i];
@@ -142,12 +162,15 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
     uint64_t cam_moves = &dm_ds_cam_moves ? dm_ds_cam_moves : 0;
     uint64_t cam_lat = &dm_ds_cam_lat_us_total ? dm_ds_cam_lat_us_total : 0;
     uint64_t dcam_moves = cam_moves - ds_prev_cam_moves;
+    int64_t drain_dx = &dm_ds_cam_drain_dx_milli ? dm_ds_cam_drain_dx_milli : 0;
+    int64_t drain_dy = &dm_ds_cam_drain_dy_milli ? dm_ds_cam_drain_dy_milli : 0;
     double cam_lat_avg_ms = dcam_moves ? (cam_lat - ds_prev_cam_lat) / 1000.0 / dcam_moves : 0;
     MLOG("[ds] frame=%llu fps=%.1f ft_ms p50=%.2f p95=%.2f max=%.2f spikes50=%llu "
          "footprint=%lluMB rss=%lluMB avail=%lluMB gpu=%lluMB thermal=%ld bc_tex=%lluMB "
          "archive dhit=%llu dmiss=%llu dadded=%llu input dsamples=%llu dpress=%llu dcamera=%llu "
          "draws=%llu ddraws=%llu cond dskip=%llu ddraw=%llu unknown=%llu prim_fail=%llu "
-         "cam rx=%d ry=%d moves=%llu lat_avg=%.2fms lat_max=%.2fms",
+         "cam dx=%.2f dy=%.2f rx=%d ry=%d remx=%.2f remy=%.2f moves=%llu lat_avg=%.2fms lat_max=%.2fms "
+         "prim_subdraws=%llu prim_gate_reject=%llu",
          frame, fps, p50, p95, mx, (unsigned long long)ds_spikes,
          (unsigned long long)ds_footprint_mb(), rss_mb, avail,
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
@@ -165,13 +188,20 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (unsigned long long)(ds_cond_draw - ds_prev_cond_draw),
          (unsigned long long)ds_cond_unknown,
          (unsigned long long)ds_prim_fails,
+         (drain_dx - ds_prev_drain_dx) / 1000.0, (drain_dy - ds_prev_drain_dy) / 1000.0,
          &dm_ds_cam_rx_now ? dm_ds_cam_rx_now : 0,
          &dm_ds_cam_ry_now ? dm_ds_cam_ry_now : 0,
+         (&dm_ds_cam_rem_x_milli ? dm_ds_cam_rem_x_milli : 0) / 1000.0,
+         (&dm_ds_cam_rem_y_milli ? dm_ds_cam_rem_y_milli : 0) / 1000.0,
          (unsigned long long)dcam_moves, cam_lat_avg_ms,
-         (&dm_ds_cam_lat_us_max ? dm_ds_cam_lat_us_max : 0) / 1000.0);
+         (&dm_ds_cam_lat_us_max ? dm_ds_cam_lat_us_max : 0) / 1000.0,
+         (unsigned long long)(dm_prim_subdraws - ds_prev_prim_sub),
+         (unsigned long long)(dm_prim_gate_rejects - ds_prev_prim_rej));
     ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
     ds_prev_samples = samples; ds_prev_presses = presses; ds_prev_drags = drags;
     ds_prev_cam_moves = cam_moves; ds_prev_cam_lat = cam_lat;
+    ds_prev_drain_dx = drain_dx; ds_prev_drain_dy = drain_dy;
+    ds_prev_prim_sub = dm_prim_subdraws; ds_prev_prim_rej = dm_prim_gate_rejects;
     ds_prev_draw = g_stat_draw;
     ds_prev_cond_skip = ds_cond_skip; ds_prev_cond_draw = ds_cond_draw;
 }

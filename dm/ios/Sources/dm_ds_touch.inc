@@ -5,7 +5,9 @@
 // publish(). DM_DS_TOUCH=0 restores the stock pad exactly: every hook
 // below is gated on dsEnabled and otherwise falls through untouched.
 // DM_DS_TOUCH=1 forces it on another title; unset = on only for this
-// title. Camera sensitivity: DM_DS_CAM_SENS (default 1.35).
+// title. Camera: bazomba delta model (see below); DM_DS_CAM_SENS
+// multiplier default 1.8 (bazomba Look slider default), DM_DS_CAM_K
+// axis gain default 1800 (derivation in BUILD-NOTES).
 //
 // Layout (big labelled keys, 1.3x hit radius, multi-touch: stick +
 // camera + button at once, ownership locked at touch-down):
@@ -13,10 +15,18 @@
 //   LOCK=RS  MENU=Plus  small: minus, 2H=X, L3, small D-pad.
 //   Menus: USE (B) confirms, ROLL (A) goes back, as the game maps them.
 //   Dynamic left stick: touch the left-bottom area, the stick centres
-//   where the finger lands. Camera: drag anywhere unclaimed,
-//   positional offset axis (full tilt 56u/sens, centre follows),
-//   immediate finger-follow, no velocity/decay lag, lift centres
-//   the axis and the camera stays. Diamond/shoulders hidden.
+//   where the finger lands. Camera: bazomba bit-by-bit delta model
+//   (tmp369 ios_touch.cpp/ios_input.cpp): per move event
+//   dx = x - lastX, dy = y - lastY (pt, anchor = last event), summed
+//   into an accumulator; dsTick (60 Hz run-loop timer) drains it once
+//   per tick: rx = clamp(K * SENS * sum dx), ry = clamp(-K * SENS *
+//   sum dy), one published sample, then zero if no new delta. No
+//   radius, deadzone, dt scaling, decay or inertia: a still finger
+//   publishes 0 and the camera freezes; lift keeps pending delta for
+//   the next drain, then 0. Saturated excess stays queued as
+//   remainder (never discarded), fractional remainder carried.
+//   One view touch, buttons own their touches (no slide-aim).
+//   Diamond/shoulders hidden.
 
 enum { DS_C_BTN = 20, DS_C_DPAD, DS_C_STICK, DS_C_CAM };
 enum { DS_ATK, DS_ROLL, DS_HEAVY, DS_BLOCK, DS_PARRY, DS_USE, DS_ITEM,
@@ -31,14 +41,17 @@ static NSString *const ds_name[DS_N] = { @"ATK", @"ROLL", @"HEAVY", @"BLOCK",
 volatile uint64_t dm_ds_input_samples, dm_ds_input_presses, dm_ds_cam_drags;
 volatile uint64_t dm_ds_cam_moves, dm_ds_cam_lat_us_total, dm_ds_cam_lat_us_max;
 volatile int32_t dm_ds_cam_rx_now, dm_ds_cam_ry_now;
+volatile int64_t dm_ds_cam_drain_dx_milli, dm_ds_cam_drain_dy_milli;
+volatile int32_t dm_ds_cam_rem_x_milli, dm_ds_cam_rem_y_milli;
 
 static CAShapeLayer *ds_key[DS_N], *ds_lab_bg;
 static CATextLayer *ds_lab[DS_N];
 static CAShapeLayer *ds_ring, *ds_knob, *ds_dpad[4];
 static BOOL ds_layers_ready;
-static CGPoint ds_stick_origin, ds_stick_now, ds_cam_origin, ds_cam_now;
+static CGPoint ds_stick_origin, ds_stick_now, ds_cam_last;
 static BOOL ds_stick_active, ds_cam_active;
-static double ds_cam_time;
+static double ds_cam_pending_ts;   // oldest undrained move timestamp
+static double ds_cam_acc_x, ds_cam_acc_y;   // summed pt deltas + remainder
 static int32_t ds_cam_rx, ds_cam_ry;
 static uint64_t ds_btn_bits, ds_dpad_bits;
 
@@ -60,14 +73,29 @@ static uint64_t ds_btn_bits, ds_dpad_bits;
     if (on < 0) { const char *e = getenv("DM_DS_LOG"); on = !(e && !strcmp(e, "0")); }
     return on;
 }
-- (CGFloat)dsSens {
+- (CGFloat)dsSens {   // bazomba Look slider: default 1.8, clamp 0.25-6
     static CGFloat s = 0;
     if (!s) {
         const char *e = getenv("DM_DS_CAM_SENS");
-        s = e && atof(e) > 0 ? (CGFloat)atof(e) : 1.35;
-        if (s < 0.2) s = 0.2; if (s > 4) s = 4;
+        s = e && atof(e) > 0 ? (CGFloat)atof(e) : 1.8;
+        if (s < 0.25) s = 0.25; if (s > 6) s = 6;
     }
     return s;
+}
+- (CGFloat)dsCamK {
+    // Axis gain: rx = clamp(K * SENS * sum dx_pt). K default 1800:
+    // full stick at sum dx = 32767/(1800*1.8) = 10.1 pt per 60 Hz
+    // tick = 606 pt/s drag at SENS 1.8 (assumption, BUILD-NOTES;
+    // DS stick response is not in code, so Hamza tunes K/SENS).
+    static CGFloat k = 0;
+    if (!k) {
+        const char *e = getenv("DM_DS_CAM_K");
+        k = e && atof(e) > 0 ? (CGFloat)atof(e) : 1800;
+        if (k < 10) k = 10; if (k > 20000) k = 20000;
+        LOG("[ds-input] camera delta model K=%.1f SENS=%.3f full_at=%.2fpt/tick (DM_DS_CAM_K/DM_DS_CAM_SENS tune)",
+            (double)k, (double)[self dsSens], 32767.0 / (k * [self dsSens]));
+    }
+    return k;
 }
 - (void)dsEnsureLayers {
     if (ds_layers_ready) return;
@@ -255,48 +283,58 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             ly = (int32_t)lrint(-dy * m * 32767);
         }
     }
-    // Camera: positional drag (usual phone drag-look). Axis follows
-    // finger offset from where it landed, immediately, no velocity
-    // sampling, no decay queue: the old per-event-delta velocity axis
-    // (dx*1890, zeroed 70ms after the last event) stuttered whenever
-    // touch events batched and read as lag on device (Video_91).
-    // Full tilt at 56u/sens offset; centre follows past full tilt so
-    // a long drag keeps turning without lifting. Stop = axis holds
-    // only while offset held; lift = centred, camera stays.
-    if (ds_cam_active) {
-        CGFloat R = 56 * self.u / [self dsSens];
-        CGFloat ox = ds_cam_now.x - ds_cam_origin.x;
-        CGFloat oy = ds_cam_now.y - ds_cam_origin.y;
-        CGFloat d = hypot(ox, oy), dz = 3 * self.u;
-        if (d > R) {   // centre follows: keep offset at full tilt
-            ds_cam_origin.x += ox * (1 - R / d);
-            ds_cam_origin.y += oy * (1 - R / d);
-            ox *= R / d; oy *= R / d; d = R;
-        }
-        if (d <= dz) { ds_cam_rx = ds_cam_ry = 0; }
-        else {
-            CGFloat m = fmin((d - dz) / (R - dz), 1) / d;
-            ds_cam_rx = (int32_t)lrint(ox * m * 32767);
-            ds_cam_ry = (int32_t)lrint(-oy * m * 32767);
-        }
-    }
-    dm_ds_cam_rx_now = ds_cam_active ? ds_cam_rx : 0;
-    dm_ds_cam_ry_now = ds_cam_active ? ds_cam_ry : 0;
+    // Camera axis is owned by dsTick's drain (bazomba poll model);
+    // dsRecompute only republishes the current drained sample beside
+    // stick/buttons, it never recomputes or extends it.
+    dm_ds_cam_rx_now = ds_cam_rx;
+    dm_ds_cam_ry_now = ds_cam_ry;
     dm_ds_input_samples++;
     pthread_mutex_lock(&g_mu);
     g_touch_face = btn & 0xf; g_touch_btn = dpad | (btn & ~0xfull);
     g_touch_lx = lx; g_touch_ly = ly;
-    g_touch_rx = ds_cam_active ? ds_cam_rx : 0;
-    g_touch_ry = ds_cam_active ? ds_cam_ry : 0;
+    g_touch_rx = ds_cam_rx;
+    g_touch_ry = ds_cam_ry;
     pthread_mutex_unlock(&g_mu);
     publish();
     [self dsRefresh];
 }
-- (void)dsTick {   // positional camera needs no decay tick (see dsRecompute)
+- (void)dsTick {
+    // Bazomba IOS_PollMouseDelta drain, once per 60 Hz tick: publish
+    // one axis sample from the summed pt deltas, carry any saturated
+    // remainder queued for later ticks, zero when nothing arrived
+    // (still finger = frozen camera, lift = 0 after pending drains).
+    if (![self dsEnabled] || _padOff) return;
+    CGFloat gain = [self dsCamK] * [self dsSens];
+    double want_x = gain * ds_cam_acc_x, want_y = -gain * ds_cam_acc_y;
+    int32_t rx = (int32_t)lrint(fmax(-32767, fmin(32767, want_x)));
+    int32_t ry = (int32_t)lrint(fmax(-32767, fmin(32767, want_y)));
+    double used_x = rx / gain, used_y = -ry / gain;
+    dm_ds_cam_drain_dx_milli += (int64_t)lrint(used_x * 1000);
+    dm_ds_cam_drain_dy_milli += (int64_t)lrint(used_y * 1000);
+    ds_cam_acc_x -= used_x; ds_cam_acc_y -= used_y;
+    if (fabs(ds_cam_acc_x) < 1e-9) ds_cam_acc_x = 0;
+    if (fabs(ds_cam_acc_y) < 1e-9) ds_cam_acc_y = 0;
+    dm_ds_cam_rem_x_milli = (int32_t)lrint(ds_cam_acc_x * 1000);
+    dm_ds_cam_rem_y_milli = (int32_t)lrint(ds_cam_acc_y * 1000);
+    if ((rx || ry) && ds_cam_pending_ts > 0) {
+        double lat = CACurrentMediaTime() - ds_cam_pending_ts;
+        if (lat >= 0 && lat < 1) {
+            uint64_t us = (uint64_t)(lat * 1e6);
+            dm_ds_cam_moves++;
+            dm_ds_cam_lat_us_total += us;
+            if (us > dm_ds_cam_lat_us_max) dm_ds_cam_lat_us_max = us;
+        }
+    }
+    if (!ds_cam_acc_x && !ds_cam_acc_y) ds_cam_pending_ts = 0;
+    if (rx == ds_cam_rx && ry == ds_cam_ry && !rx && !ry) return;
+    ds_cam_rx = rx; ds_cam_ry = ry;
+    [self dsRecompute];
 }
 - (void)dsResetState {
     ds_stick_active = ds_cam_active = NO;
     ds_cam_rx = ds_cam_ry = 0;
+    ds_cam_acc_x = ds_cam_acc_y = 0; ds_cam_pending_ts = 0;
+    dm_ds_cam_rem_x_milli = dm_ds_cam_rem_y_milli = 0;
     ds_btn_bits = ds_dpad_bits = 0;
 }
 - (void)dsTouchesBegan:(NSSet<UITouch *> *)ts {
@@ -321,10 +359,9 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             [self dsInputLog:"stick begin"];
             continue;
         }
-        if (!ds_cam_active) {   // anywhere unclaimed: camera drag
+        if (!ds_cam_active) {   // anywhere unclaimed: one view touch
             [_owner setObject:@(DS_C_CAM) forKey:t];
-            ds_cam_active = YES; ds_cam_origin = ds_cam_now = p;
-            ds_cam_rx = ds_cam_ry = 0; ds_cam_time = CACurrentMediaTime();
+            ds_cam_active = YES; ds_cam_last = p;   // anchor = touch-down
             dm_ds_cam_drags++;
             [self dsInputLog:"camera begin"];
         }
@@ -337,17 +374,12 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
         int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == DS_C_STICK) ds_stick_now = p;
         else if (c == DS_C_CAM) {
-            ds_cam_now = p; ds_cam_time = CACurrentMediaTime();
-            // touch timestamp -> axis publish latency (same clock:
-            // UITouch.timestamp and CACurrentMediaTime are both
-            // mach_absolute_time-based seconds).
-            double lat = CACurrentMediaTime() - t.timestamp;
-            if (lat >= 0 && lat < 1) {
-                uint64_t us = (uint64_t)(lat * 1e6);
-                dm_ds_cam_moves++;
-                dm_ds_cam_lat_us_total += us;
-                if (us > dm_ds_cam_lat_us_max) dm_ds_cam_lat_us_max = us;
-            }
+            // Bazomba delta: dx = x - lastX per event, summed raw pt
+            // (gain applied once at drain). Anchor follows the event.
+            if (!ds_cam_pending_ts) ds_cam_pending_ts = t.timestamp;
+            ds_cam_acc_x += p.x - ds_cam_last.x;
+            ds_cam_acc_y += p.y - ds_cam_last.y;
+            ds_cam_last = p;
         }
     }
     [self dsRecompute];
@@ -358,7 +390,9 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
         int c = (int)(v & 0xff);
         if (c == DS_C_STICK) { ds_stick_active = NO; [self dsInputLog:"stick end"]; }
         if (c == DS_C_CAM) {
-            ds_cam_active = NO; ds_cam_rx = ds_cam_ry = 0;
+            // Lift: owner released only; pending delta/remainder stay
+            // queued and drain on later ticks, then axis is 0.
+            ds_cam_active = NO;
             [self dsInputLog:"camera end"];
         }
         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t];
