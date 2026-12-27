@@ -241,10 +241,13 @@ def classic_engine(cache):
             # Renderer: [ds] logs + conditional-render counters + black notes
             replace(legacy_renderer,
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
-                    '#include "dm_ds_log.inc"\n'
+                    'static void dm_ds_log_frame(uint64_t); static void dm_ds_log_stat(unsigned long long, unsigned long long);\n'
+                    'static void dm_ds_black_note(const char *, const char *); static void dm_ds_cond_note(int, int);\n'
+                    'static uint64_t ds_cond_skip, ds_cond_draw;\n'
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); dm_ds_log_frame(f); }')
             replace(legacy_renderer,
                     'void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {',
+                    '#include "dm_ds_log.inc"\n'
                     'void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {\n'
                     '    dm_ds_log_stat(frame, rss_mb);   // [ds] per-300-frames line (DM_DS_LOG=0 off)')
             replace(legacy_renderer,

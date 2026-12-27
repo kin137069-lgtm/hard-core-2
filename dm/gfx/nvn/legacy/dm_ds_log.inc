@@ -32,7 +32,7 @@ static uint64_t ds_spikes, ds_last_spike_log_ns;
 static uint64_t ds_prev_draw, ds_prev_hit, ds_prev_miss, ds_prev_added;
 static uint64_t ds_prev_samples, ds_prev_presses, ds_prev_drags;
 static uint64_t ds_first_fail_ns, ds_first_gameplay_ns, ds_prim_fails;
-static uint64_t ds_cond_skip, ds_cond_draw, ds_cond_unknown;
+static uint64_t ds_cond_unknown;   // ds_cond_skip/draw declared at the mtl_set_frame hook
 static uint64_t ds_prev_cond_skip, ds_prev_cond_draw;
 
 static void dm_ds_black_note(const char *what, const char *detail) {
