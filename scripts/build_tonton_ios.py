@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 10
+OVERLAY_VERSION = 11
 
 
 def say(message):
@@ -189,9 +189,9 @@ def classic_engine(cache):
             # main0_p retried only when Metal rejects [[primitive_id]]
             # (A13; the failing pass is one fullscreen primitive writing
             # a 320x180 image, so primitive_id is identically 0 there).
-            # 60 fps: runtime re-apply of the two proven profile cuts
-            # (patches.py) in hle_fpslock, build-id gated, words verified,
-            # DM_DS_FPS=30 restores the original 30 fps words.
+            # 60 fps: cuts BAKED into main.patched.bin (inputs-v2). Runtime
+            # write crashed SIGBUS on signed TEXT (2026-12-27 device log);
+            # hle_fpslock tick is verify/log only, never writes.
             def replace_all(rel, old, new):
                 dst = engine / rel
                 body = dst.read_text()
@@ -344,17 +344,15 @@ def classic_engine(cache):
                     '            if (!noted++) LOG("[RED] main: DS frame-timing word at +%#x is %#x, expected %#x/%#x; leaving timing", cuts[i].off, cur[i], cuts[i].orig, cuts[i].cut);\n'
                     '            return;\n'
                     '        }\n'
-                    '    int changed = 0;\n'
-                    '    for (int i = 0; i < 2; i++) {\n'
-                    '        uint32_t want = target == 60 ? cuts[i].cut : cuts[i].orig;\n'
-                    '        if (cur[i] == want) continue;\n'
-                    '        uint32_t *dst = (uint32_t *)(ds_base + cuts[i].off);\n'
-                    '        dm_guest_write_prepare(dst, 4);\n'
-                    '        __atomic_store_n(dst, want, __ATOMIC_RELAXED);\n'
-                    '        sys_icache_invalidate(dst, 4);\n'
-                    '        changed = 1;\n'
-                    '    }\n'
-                    '    if (changed) LOG("main: DS frame timing %d fps (limiter + fixed step cuts %s; DM_DS_FPS=30 restores 30)", target, target == 60 ? "applied" : "reverted");\n'
+                    '    // CRASH FIX 2026-12-27: never write these words at runtime.\n'
+                    '    // Device log proved SIGBUS in dm_fps_lock_tick writing\n'
+                    '    // main+0x706fa4: signed __TEXT is prot=0x5 read/execute.\n'
+                    '    // The 60 fps cuts are now baked into main.patched.bin\n'
+                    '    // (private inputs-v2) before signing; this tick only\n'
+                    '    // verifies and logs once. DM_DS_FPS cannot unpatch code.\n'
+                    '    static int noted;\n'
+                    '    if (!noted++) LOG("[unified-log] DS frame timing baked words %#x %#x target=%d runtime_write=never (signed TEXT crash guard)", cur[0], cur[1], target);\n'
+                    '    state = -1;\n'
                     '}\n'
                     'void dm_fps_lock_tick(void) {\n    ds_fps_tick();\n    witcher_fps_tick();')
             replace('dm/host/hle_fpslock.c', '#include <mach/mach.h>',
@@ -416,6 +414,87 @@ def classic_engine(cache):
             replace('dm/gfx/tools/dmsh_build.py',
                     "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}),",
                     "            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u'} if fu else {}), **({'entry_m': 'main0_m', 'uint_mask_m': fmask} if fu and fmask else {}), **({'entry_d': 'main0_d'} if fd else {}), **({'entry_p': 'main0_p'} if fp else {}),")
+            # Unified deep log (Hamza 2026-12-27: all logs in ONE
+            # place, deeper, log everything). Documents/log.txt is
+            # append-only across sessions with a session header;
+            # legacy log.prev.txt + Logs/previous-*.txt +
+            # Logs/Crashes/crash-*.txt are merged into it once
+            # (tail-capped) and removed, so one file holds launcher,
+            # bake, [ds], black, input, lifecycle and crash sections.
+            # Cap: over 6 MB keep last 3 MB. Crash handler already
+            # writes [dm] CRASH to stderr = this same file.
+            replace('dm/ios/Sources/main.m',
+                    '    // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong\n'
+                    '    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];\n'
+                    '    // Keep a bounded history across repeated launches: the report being\n'
+                    '    // investigated must survive the player\'s attempts to reopen the game.\n'
+                    '    NSString *history = [doc stringByAppendingPathComponent:@"Logs"];\n'
+                    '    [fm createDirectoryAtPath:history withIntermediateDirectories:YES attributes:nil error:nil];\n'
+                    '    // Do not rotate away the evidence if a crash archive could not be made.\n'
+                    '    if (!dm_archive_crash_log(log, history) || !dm_archive_crash_log(prev, history)) {\n'
+                    '        NSLog(@"[RED] boot: cannot preserve crash log; existing reports retained");\n'
+                    '        return 0;\n'
+                    '    }\n'
+                    '    if ([fm fileExistsAtPath:prev]) {\n'
+                    '        NSString *last = [history stringByAppendingPathComponent:@"previous-4.txt"];\n'
+                    '        [fm removeItemAtPath:last error:nil];\n'
+                    '        for (int i = 3; i >= 1; i--) {\n'
+                    '            NSString *a = [history stringByAppendingPathComponent:[NSString stringWithFormat:@"previous-%d.txt", i]];\n'
+                    '            NSString *b = [history stringByAppendingPathComponent:[NSString stringWithFormat:@"previous-%d.txt", i + 1]];\n'
+                    '            [fm moveItemAtPath:a toPath:b error:nil];\n'
+                    '        }\n'
+                    '        [fm moveItemAtPath:prev toPath:[history stringByAppendingPathComponent:@"previous-1.txt"] error:nil];\n'
+                    '    }\n'
+                    '    [fm moveItemAtPath:log toPath:prev error:nil];\n'
+                    '    if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);',
+                    '    // [unified-log] ONE log file: Documents/log.txt, append\n'
+                    '    // across sessions, everything in one place.\n'
+                    '    NSString *log = [doc stringByAppendingPathComponent:@"log.txt"];\n'
+                    '    {   // merge legacy separate logs once, then remove them\n'
+                    '        NSMutableArray<NSString *> *legacy = [NSMutableArray array];\n'
+                    '        NSString *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];\n'
+                    '        if ([fm fileExistsAtPath:prev]) [legacy addObject:prev];\n'
+                    '        NSString *hist = [doc stringByAppendingPathComponent:@"Logs"];\n'
+                    '        for (NSString *n in [fm contentsOfDirectoryAtPath:hist error:nil])\n'
+                    '            if ([n hasSuffix:@".txt"]) [legacy addObject:[hist stringByAppendingPathComponent:n]];\n'
+                    '        NSString *cr = [hist stringByAppendingPathComponent:@"Crashes"];\n'
+                    '        for (NSString *n in [fm contentsOfDirectoryAtPath:cr error:nil])\n'
+                    '            if ([n hasSuffix:@".txt"]) [legacy addObject:[cr stringByAppendingPathComponent:n]];\n'
+                    '        if (legacy.count) {\n'
+                    '            NSFileHandle *out = [NSFileHandle fileHandleForWritingAtPath:log];\n'
+                    '            if (!out) { [fm createFileAtPath:log contents:nil attributes:nil]; out = [NSFileHandle fileHandleForWritingAtPath:log]; }\n'
+                    '            [out seekToEndOfFile];\n'
+                    '            for (NSString *f in legacy) {\n'
+                    '                NSData *d = [NSData dataWithContentsOfFile:f];\n'
+                    '                if (d.length > 1048576) d = [d subdataWithRange:NSMakeRange(d.length - 1048576, 1048576)];\n'
+                    '                [out writeData:[[NSString stringWithFormat:@"\\n[unified-log] imported legacy %@ (%lu bytes tail)\\n", f.lastPathComponent, (unsigned long)d.length] dataUsingEncoding:NSUTF8StringEncoding]];\n'
+                    '                if (d) [out writeData:d];\n'
+                    '                [fm removeItemAtPath:f error:nil];\n'
+                    '            }\n'
+                    '            [out synchronizeFile]; [out closeFile];\n'
+                    '            [fm removeItemAtPath:hist error:nil];\n'
+                    '        }\n'
+                    '    }\n'
+                    '    {   // cap: over 6 MB keep last 3 MB, same single file\n'
+                    '        NSDictionary *at = [fm attributesOfItemAtPath:log error:nil];\n'
+                    '        unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];\n'
+                    '        if (sz > 6291456) {\n'
+                    '            NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:log];\n'
+                    '            [in seekToFileOffset:sz - 3145728];\n'
+                    '            NSData *tail = [in readDataToEndOfFile]; [in closeFile];\n'
+                    '            [tail writeToFile:log atomically:YES];\n'
+                    '        }\n'
+                    '    }\n'
+                    '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-crashfix overlay=11 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '            [[NSDate date] description].UTF8String,\n'
+                    '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
+                    '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
+                    '            UIDevice.currentDevice.systemVersion.UTF8String,\n'
+                    '            UIDevice.currentDevice.model.UTF8String);\n'
+                    '    fflush(stderr);')
             # English pre-settings: every user-facing Chinese string in
             # the classic iOS front end, string by string. The launcher
             # dictionary values become their English keys (70 entries);
