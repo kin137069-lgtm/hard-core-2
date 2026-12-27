@@ -73,13 +73,13 @@ jobs:
           DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
           DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
           DM_SHOW_FPS=1 \
-          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-direct.ipa" \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-tpf.ipa" \
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
       - name: verify controls build (metallibs, controls/English/log strings, no romfs)
         run: |
-          python3 - "$RUNNER_TEMP/out/hard-core-2-direct.ipa" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/out/hard-core-2-tpf.ipa" <<'PYEOF'
           import sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = z.namelist()
@@ -90,11 +90,13 @@ jobs:
           exe = [n for n in names if n.endswith('/DmIOS')][0]
           data = z.read(exe)
           for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
-                    b'Building shaders (failed', b'phys_footprint',
+                    b'Building shaders + textures (failed', b'phys_footprint',
                     b'hard core 2 touch controls on', b'DM_DS_TOUCH', b'DM_DS_CAM_SENS', b'camera delta model',
                     b'[ds] frame=', b'[ds-spike]', b'[ds-black]', b'[ds-input]',
                     b'prim_emu first pipeline', b'prim_emu first draw', b'prim_emu gate reject', b'store decision', b'DM_DS_PRIM', b'DM_DS_CAM_K', b'cam dx=', b'remx=', b'prim_subdraws=', b'lat_avg=', b'DS frame timing baked words', b'[unified-log] ===== session start', b'runtime_write=never',
                     b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
+                    b'EDIT', b'dm_controls_layout.tsv', b'[ds-tex]', b'dm_tex_cache',
+                    b'tpf bake', b'dm_tpf_manifest.tsv', b'DM_DS_TPF_BAKE',
                     b'SETTINGS', b'direct launch to game', b'cam-drain', b'[ds-verify]', b'archive_verified', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
               assert s in data, s
@@ -113,8 +115,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          gh release create ipa-direct-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 direct-launch IPA" --notes "Private test IPA: direct launch to game, SETTINGS button on controls (English), display-link bazomba camera drain, first-launch bake all shaders + recorded exact pipelines, persistent archive quarantine/verify, AO prim-emu guarded, unified log, controls, baked 60fps cuts. No romfs inside." 2>/dev/null || true
-          gh release upload ipa-direct-v1 "$RUNNER_TEMP/out/hard-core-2-direct.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          gh release create ipa-tpf-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 TPF texture-bake IPA" --notes "Private test IPA overlay v16: first-launch whole-game TPF texture bake (10992 unique eligible, ~4.70GB cache, manifest skip, kill-resumable) + all shaders/recorded exact pipelines, controls editor pill-trap fixes, direct launch, SETTINGS English, bazomba camera, AO prim-emu guarded, unified log, save. No romfs inside. No fix claim." 2>/dev/null || true
+          gh release upload ipa-tpf-v1 "$RUNNER_TEMP/out/hard-core-2-tpf.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
           ls -la "$RUNNER_TEMP/out"
       - name: upload logs (public artifact, logs only)
         if: always()

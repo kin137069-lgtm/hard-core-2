@@ -110,14 +110,14 @@ static void dm_bake_ram(const char *tag, unsigned long long frame) {
          cs.loaded, cs.hits, cs.misses, cs.bypassed, cs.added, cs.saved,
          cs.write_failed, cs.disabled);
 }
-static void dm_bake_record_poll(unsigned long long frame);
+static void dm_bake_record_poll(unsigned long long frame, int force);
 static int dm_bake_archive_flush(const char *why);
 static _Atomic int g_bake_gate_done, g_bake_archive_dead, g_bake_archive_verified;
 static void dm_bake_ram_log(unsigned long long frame) {
     // Recording poll first (own throttle/thread check inside); the RAM
     // line itself is throttled so the 60-frame cadence from
     // dm_ds_log_frame does not flood the log.
-    dm_bake_record_poll(frame);
+    dm_bake_record_poll(frame, 0);
     if (atomic_load(&g_bake_armed) && atomic_load(&g_bake_gate_done) &&
         !atomic_load(&g_bake_archive_dead)) {
         nvn_cache_status cs; nvn_cache_snapshot(&cs);
@@ -394,9 +394,13 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
 }
 // Suspend/drain hook (mtl_drain, overlay-wired): persist recording +
 // archive before the process can be killed in background.
+static dispatch_queue_t g_rec_write_q;
 static void dm_bake_suspend_flush(void) {
     if (!atomic_load(&g_bake_armed)) return;
-    dm_bake_record_poll(0);
+    // Force: suspend must not be throttled away (2 s batch window)
+    // and queued atomic writes must land before background kill.
+    dm_bake_record_poll(0, 1);
+    if (g_rec_write_q) dispatch_sync(g_rec_write_q, ^{});
     int verified = dm_bake_archive_flush("suspend");
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     MLOG("[bake] suspend flush archive_verified=%d added=%llu saved=%llu write_failed=%d",
@@ -414,6 +418,13 @@ static NSMutableOrderedSet<NSString *> *g_rec_user_rows, *g_rec_local_rows;
 static NSMutableSet<NSString *> *g_rec_seen;
 static int g_rec_loaded, g_rec_failed;
 static uint64_t g_rec_last_poll_ns, g_rec_last_n, g_rec_unrecordable, g_rec_dropped;
+// Slot fingerprints (key hash + value pointer) from the last poll:
+// only slots whose fingerprint changed are encoded (pso_skey_from +
+// hex + NSString) -- the old poll re-encoded the whole table every
+// time g_pso grew. A table grow rehashes every slot, so fingerprints
+// reset then and the seen-set dedupes that one full pass.
+static uint64_t *g_rec_fp; static void **g_rec_fp_val;
+static uint32_t g_rec_fp_cap;
 static NSString *dm_bake_local_path(void) { return dm_bake_sibling_path(@"dm_bake_exact_local.tsv"); }
 static void dm_bake_record_load_file(NSString *path, NSMutableOrderedSet<NSString *> *rows) {
     NSString *txt = path ? [NSString stringWithContentsOfFile:path
@@ -453,7 +464,7 @@ static int dm_bake_write_rows(NSString *path, NSMutableOrderedSet<NSString *> *r
     } else unlink(tmp.fileSystemRepresentation);
     return ok;
 }
-static void dm_bake_record_poll(unsigned long long frame) {
+static void dm_bake_record_poll(unsigned long long frame, int force) {
     const char *e = getenv("DM_BAKE_RECORD");
     if (e && !strcmp(e, "0")) return;
     if (atomic_load(&g_bake_armed) && !atomic_load(&g_bake_gate_done)) return;   // gate owns g_pso until boot
@@ -461,8 +472,8 @@ static void dm_bake_record_poll(unsigned long long frame) {
     uint64_t now = bp_now();
     // g_pso only grows; no growth = no new exact rows. Small growth is
     // batched for 2 s so the poll itself never becomes a frame spike.
-    if (g_rec_loaded && (uint64_t)g_pso.n == g_rec_last_n) return;
-    if (g_rec_last_poll_ns && now - g_rec_last_poll_ns < 2000000000ull &&
+    if (!force && g_rec_loaded && (uint64_t)g_pso.n == g_rec_last_n) return;
+    if (!force && g_rec_last_poll_ns && now - g_rec_last_poll_ns < 2000000000ull &&
         (uint64_t)g_pso.n - g_rec_last_n < 32) return;
     if (g_pso.klen != sizeof(pso_key) || !g_pso.keys || !g_pso.vals) return;
     g_rec_last_poll_ns = now; g_rec_last_n = g_pso.n;
@@ -483,8 +494,27 @@ static void dm_bake_record_poll(unsigned long long frame) {
         if (g_rec_failed) return;
         NSUInteger new_user = 0, new_local = 0;
         char shex[sizeof(pso_skey) * 2 + 1];
+        if (g_rec_fp_cap != g_pso.cap) {
+            free(g_rec_fp); free(g_rec_fp_val);
+            g_rec_fp = calloc(g_pso.cap, sizeof *g_rec_fp);
+            g_rec_fp_val = calloc(g_pso.cap, sizeof *g_rec_fp_val);
+            g_rec_fp_cap = (g_rec_fp && g_rec_fp_val) ? g_pso.cap : 0;
+        }
+        uint64_t encoded = 0, fp_skipped = 0;
         for (uint32_t i = 0; i < g_pso.cap; i++) {
-            if (!g_pso.vals[i]) continue;
+            if (!g_pso.vals[i]) {
+                if (g_rec_fp_cap) { g_rec_fp[i] = 0; g_rec_fp_val[i] = NULL; }
+                continue;
+            }
+            if (g_rec_fp_cap) {
+                uint64_t fp = nvn_hm_hash(g_pso.keys + (size_t)i * g_pso.klen,
+                                          g_pso.klen);
+                if (g_rec_fp[i] == fp && g_rec_fp_val[i] == g_pso.vals[i]) {
+                    fp_skipped++; continue;   // unchanged slot: no encode
+                }
+                g_rec_fp[i] = fp; g_rec_fp_val[i] = g_pso.vals[i];
+            }
+            encoded++;
             pso_key *k = (pso_key *)(g_pso.keys + (size_t)i * g_pso.klen);
             NvShader *vs = (__bridge NvShader *)k->vs;
             NvShader *fs = (__bridge NvShader *)k->fs;
@@ -513,21 +543,22 @@ static void dm_bake_record_poll(unsigned long long frame) {
         if (new_user || new_local) {
             // Atomic rewrite + fsync off the submit thread (serial queue,
             // last write wins); a kill mid-write keeps the previous file.
-            static dispatch_queue_t write_q;
             static dispatch_once_t once;
             dispatch_once(&once, ^{
-                write_q = dispatch_queue_create("dm.bake.record",
+                g_rec_write_q = dispatch_queue_create("dm.bake.record",
                     dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
             });
             NSArray<NSString *> *user_copy = new_user ? g_rec_user_rows.array : nil;
             NSArray<NSString *> *local_copy = new_local ? g_rec_local_rows.array : nil;
             NSString *user_path = pso_user_path(), *local_path = dm_bake_local_path();
             MLOG("[bake-record] frame=%llu g_pso=%u new_user=%lu new_local=%lu "
-                 "total_user=%lu total_local=%lu unrecordable_merged=%llu dropped_cap=%llu",
+                 "total_user=%lu total_local=%lu unrecordable_merged=%llu dropped_cap=%llu "
+                 "encoded=%llu fp_skipped=%llu force=%d",
                  frame, g_pso.n, (unsigned long)new_user, (unsigned long)new_local,
                  (unsigned long)g_rec_user_rows.count, (unsigned long)g_rec_local_rows.count,
-                 (unsigned long long)g_rec_unrecordable, (unsigned long long)g_rec_dropped);
-            dispatch_async(write_q, ^{
+                 (unsigned long long)g_rec_unrecordable, (unsigned long long)g_rec_dropped,
+                 (unsigned long long)encoded, (unsigned long long)fp_skipped, force);
+            dispatch_async(g_rec_write_q, ^{
                 @autoreleasepool {
                     int ok_user = !user_copy || dm_bake_write_rows(user_path,
                         [NSMutableOrderedSet orderedSetWithArray:user_copy]);
@@ -667,7 +698,9 @@ static void dm_bake_run(void) {
     }
     uint64_t t0 = bp_now();
     dm_bake_ram("before", 0);
-    dm_ds_tex_bake_census();   // [ds-tex] all-textures coverage/blocker
+    dm_ds_tex_bake_census();   // [ds-tex] cache coverage before the bake
+    dm_ds_tpf_bake();          // [ds-tex] whole-game TPF texture phase (v16)
+    dm_bake_ram("after-textures", 0);
     NSArray<NSString *> *keys = [g_shmap.allKeys sortedArrayUsingSelector:@selector(compare:)];
     // Recorded exact stage-less/TF rows (direct+resident below).
     NSMutableArray<NSString *> *exact_local = [NSMutableArray array];

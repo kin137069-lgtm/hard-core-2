@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 15
+OVERLAY_VERSION = 16
 
 
 def say(message):
@@ -126,8 +126,20 @@ def classic_engine(cache):
             shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_ds_tex.inc',
                             engine / 'dm/gfx/nvn/dm_ds_tex.inc')
             additions.append(engine / 'dm/gfx/nvn/dm_ds_tex.inc')
+            # Whole-game TPF texture bake (dm_ds_tpf.inc, overlay
+            # v16): romfs dvdbnd/DCX/BND3/BDF3/TPF enumeration into
+            # the same dm_tex_cache at the bake gate; romfs_image.h
+            # copied beside it (already included via nvn_shader_image.h
+            # in this TU, guarded there). DM_DS_TPF_BAKE=0 = v15
+            # encounter-only cache.
+            shutil.copyfile(REPO / 'dm/gfx/nvn/legacy/dm_ds_tpf.inc',
+                            engine / 'dm/gfx/nvn/dm_ds_tpf.inc')
+            additions.append(engine / 'dm/gfx/nvn/dm_ds_tpf.inc')
+            shutil.copyfile(REPO / 'dm/host/romfs_image.h',
+                            engine / 'dm/gfx/nvn/romfs_image.h')
+            additions.append(engine / 'dm/gfx/nvn/romfs_image.h')
             replace(legacy_renderer, '#include "nvn_legacy_sparse.inc"\n',
-                    '#include "nvn_legacy_sparse.inc"\n#include "dm_ds_tex.inc"\n')
+                    '#include "nvn_legacy_sparse.inc"\n#include "dm_ds_tex.inc"\n#include "dm_ds_tpf.inc"\n')
             replace(legacy_renderer,
                     '            if (clean && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex)) { clean = 0;',
                     '            int ds_tex_lost = 0;\n'
@@ -202,7 +214,7 @@ def classic_engine(cache):
                     '            return;\n'
                     '        }\n'
                     '        char title[128];\n'
-                    '        snprintf(title, sizeof title, "Building shaders (failed %u, skipped %u)", failed, skipped);\n'
+                    '        snprintf(title, sizeof title, "Building shaders + textures (failed %u, skipped %u)", failed, skipped);\n'
                     '        front_progress(title, (long)done, (long)(total ? total : 1));\n'
                     '    }];\n'
                     '    (void)timer;\n'
@@ -597,7 +609,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=14 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=16 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

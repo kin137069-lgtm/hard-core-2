@@ -349,7 +349,8 @@ static UITextField *ds_combo_field;
 static BOOL ds_editing, ds_reset_armed;
 static int ds_selected = -1, ds_drag_id = -1;
 static __weak UITouch *ds_drag_touch;
-static CGPoint ds_drag_offset;
+static CGPoint ds_drag_offset, ds_drag_start;
+static BOOL ds_drag_moved;   // past the 8pt threshold: only then move/save
 static BOOL ds_latched[DS_MAXCTL], ds_prev_held[DS_MAXCTL], ds_held_now[DS_MAXCTL];
 static uint64_t ds_latch_mask[DS_MAXCTL];
 static double ds_turbo_start[DS_MAXCTL];
@@ -520,17 +521,74 @@ static uint64_t ds_btn_bits, ds_dpad_bits;
     if (id < DS_N) return 1ull << ds_bit[id];
     return 0;
 }
+// SETTINGS pill rect (front_ios.m overlay): top-centre, 118x34u at
+// safe-top + 10u, above the pad. EDIT/HIDE dragged (or loaded) under
+// it are untappable -- the v15 trap. Clamp pill centres out of that
+// rect and keep the two pills separated, on drag and on load.
+- (CGRect)dsSettingsRect {
+    CGRect b = self.bounds;
+    CGRect safe = UIEdgeInsetsInsetRect(b, self.safeAreaInsets);
+    CGFloat u = fmin(b.size.height / 430.0, 1.3);
+    CGFloat w = 118 * u, h = 34 * u;
+    return CGRectMake(floor(CGRectGetMidX(b) - w / 2),
+                      floor(CGRectGetMinY(safe) + 10 * u), w, h);
+}
+- (CGPoint)dsPillDefaultCenter:(int)which {
+    CGRect s = self.corner; CGFloat u = self.u;
+    return CGPointMake(CGRectGetMaxX(s) - (which ? 138 : 214) * u,
+                       CGRectGetMinY(self.safe) + 40 * u);
+}
+- (CGPoint)dsPillRawCenter:(int)which {
+    if (ds_ui_haspos[which] && self.bounds.size.width > 0)
+        return CGPointMake(ds_ui_fx[which] * self.bounds.size.width,
+                           ds_ui_fy[which] * self.bounds.size.height);
+    return [self dsPillDefaultCenter:which];
+}
+- (CGPoint)dsPillClampCenter:(int)which center:(CGPoint)c {
+    CGFloat u = self.u, w = 68 * u, h = 32 * u;
+    CGRect b = self.bounds;
+    if (b.size.width < w + 8 || b.size.height < h + 8)
+        return [self dsPillDefaultCenter:which];   // fallback entry
+    for (int iter = 0; iter < 4; iter++) {
+        c.x = ds_clampf(c.x, w / 2 + 4, b.size.width - w / 2 - 4);
+        c.y = ds_clampf(c.y, h / 2 + 4, b.size.height - h / 2 - 4);
+        CGRect mine = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
+        CGRect set = CGRectInset([self dsSettingsRect], -6, -6);
+        if (CGRectIntersectsRect(mine, set)) {
+            // Push out along the cheapest side that stays in bounds.
+            CGFloat left = CGRectGetMinX(set) - w / 2 - 2;
+            CGFloat right = CGRectGetMaxX(set) + w / 2 + 2;
+            CGFloat below = CGRectGetMaxY(set) + h / 2 + 2;
+            CGFloat dl = fabs(c.x - left), dr = fabs(c.x - right);
+            CGFloat db = fabs(c.y - below);
+            if (db <= dl && db <= dr) c.y = below;
+            else if (dl <= dr) c.x = left;
+            else c.x = right;
+            continue;
+        }
+        CGPoint other = [self dsPillRawCenter:1 - which];
+        CGRect theirs = CGRectMake(other.x - w / 2 - 4, other.y - h / 2 - 4,
+                                   w + 8, h + 8);
+        if (CGRectIntersectsRect(mine, theirs)) {
+            CGFloat px = (w + 8) - fabs(c.x - other.x);
+            CGFloat py = (h + 8) - fabs(c.y - other.y);
+            if (px < py) c.x += (c.x >= other.x ? px : -px);
+            else c.y += (c.y >= other.y ? py : -py);
+            continue;
+        }
+        break;
+    }
+    c.x = ds_clampf(c.x, w / 2 + 4, b.size.width - w / 2 - 4);
+    c.y = ds_clampf(c.y, h / 2 + 4, b.size.height - h / 2 - 4);
+    CGRect mine = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
+    if (CGRectIntersectsRect(mine, CGRectInset([self dsSettingsRect], -6, -6)))
+        return [self dsPillDefaultCenter:which];   // fallback entry
+    return c;
+}
 - (CGRect)dsPillFrame:(int)which {   // 0 EDIT, 1 HIDE: top row, left of MENU
     CGFloat u = self.u, w = 68 * u, h = 32 * u;
-    CGPoint c;
-    if (ds_ui_haspos[which] && self.bounds.size.width > 0)
-        c = CGPointMake(ds_ui_fx[which] * self.bounds.size.width,
-                        ds_ui_fy[which] * self.bounds.size.height);
-    else {
-        CGRect s = self.corner;
-        c = CGPointMake(CGRectGetMaxX(s) - (which ? 138 : 214) * u,
-                        CGRectGetMinY(self.safe) + 40 * u);
-    }
+    CGPoint c = [self dsPillClampCenter:which
+                                 center:[self dsPillRawCenter:which]];
     return CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
 }
 static CGPathRef dsCircle(CGPoint c, CGFloat r) {
@@ -589,6 +647,21 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
     ds_knob.path = kp; ds_knob.shadowPath = kp; CGPathRelease(kp);
     [CATransaction commit];
     if (ds_edit_btn) {
+        // Load nudge: a persisted pill trapped under SETTINGS (or on
+        // the other pill) is moved to its clamped spot and re-saved,
+        // so the trap cannot survive a relaunch.
+        for (int k = 0; k < 2; k++) if (ds_ui_haspos[k] &&
+            self.bounds.size.width > 0 && self.bounds.size.height > 0) {
+            CGPoint raw = [self dsPillRawCenter:k];
+            CGPoint cl = [self dsPillClampCenter:k center:raw];
+            if (hypot(cl.x - raw.x, cl.y - raw.y) > 0.5) {
+                ds_ui_fx[k] = cl.x / self.bounds.size.width;
+                ds_ui_fy[k] = cl.y / self.bounds.size.height;
+                LOG("[ds-edit] pill %s nudged out of SETTINGS/overlap trap",
+                    k ? "HIDE" : "EDIT");
+                ds_state_save("pill nudge");
+            }
+        }
         ds_edit_btn.frame = [self dsPillFrame:0];
         ds_hide_btn.frame = [self dsPillFrame:1];
         ds_edit_btn.titleLabel.font = [UIFont boldSystemFontOfSize:12 * u];
@@ -972,6 +1045,7 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             int hit = [self dsEditHitAt:p];
             if (hit < 0) continue;
             ds_drag_touch = t; ds_drag_id = hit;
+            ds_drag_start = p; ds_drag_moved = NO;
             CGPoint c = hit >= DS_EDIT_ID
                 ? CGPointMake(CGRectGetMidX([self dsPillFrame:hit - DS_EDIT_ID]),
                               CGRectGetMidY([self dsPillFrame:hit - DS_EDIT_ID]))
@@ -1030,11 +1104,19 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             if (t != ds_drag_touch) continue;
             CGPoint p = [t locationInView:self], b = CGPointMake(
                 self.bounds.size.width, self.bounds.size.height);
+            // Drag threshold: a tap to select must not move the
+            // control or stamp haspos (which would freeze a default
+            // control at a fraction and persist it).
+            if (!ds_drag_moved &&
+                hypot(p.x - ds_drag_start.x, p.y - ds_drag_start.y) < 8)
+                continue;
+            ds_drag_moved = YES;
             CGPoint c = CGPointMake(
                 ds_clampf(p.x + ds_drag_offset.x, 20, fmax(20, b.x - 20)),
                 ds_clampf(p.y + ds_drag_offset.y, 20, fmax(20, b.y - 20)));
             if (ds_drag_id >= DS_EDIT_ID) {
                 int k = ds_drag_id - DS_EDIT_ID;
+                c = [self dsPillClampCenter:k center:c];
                 ds_ui_haspos[k] = YES;
                 ds_ui_fx[k] = c.x / b.x; ds_ui_fy[k] = c.y / b.y;
             } else if (ds_drag_id >= 0) {
@@ -1067,8 +1149,8 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t];
             if (t == ds_drag_touch) {
                 ds_drag_touch = nil;
-                if (ds_drag_id >= 0) ds_state_save("drag");
-                ds_drag_id = -1;
+                if (ds_drag_id >= 0 && ds_drag_moved) ds_state_save("drag");
+                ds_drag_id = -1; ds_drag_moved = NO;
             }
         }
         [self dsLayout];
@@ -1212,7 +1294,8 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             forControlEvents:UIControlEventValueChanged];
         [ds_row_slider[i] addTarget:self action:@selector(dsSliderDone:)
             forControlEvents:UIControlEventTouchUpInside |
-                             UIControlEventTouchUpOutside];
+                             UIControlEventTouchUpOutside |
+                             UIControlEventTouchCancel];
         [ds_panel_content addSubview:ds_row_slider[i]];
     }
     static NSString *const sw_names[3] = { @"Visible", @"Turbo", @"Hold" };
@@ -1447,9 +1530,8 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
     ds_reset_armed = NO;
     ds_g_stick_sens = ds_g_scale = ds_g_opacity = 1;
     ds_g_cam_sens = ds_env_cam_sens(); ds_g_turbo_hz = 15;
-    if (ds_selected >= 0) {
-        ds_ctl_scale[ds_selected] = ds_ctl_opacity[ds_selected] = 1;
-    }
+    for (int i = 0; i < DS_MAXCTL; i++)
+        ds_ctl_scale[i] = ds_ctl_opacity[i] = 1;   // every control, not just selected
     ds_state_save("reset sliders");
     LOG("[ds-edit] reset sliders (camera sens back to %.2f)", ds_g_cam_sens);
     [self dsLayout];
