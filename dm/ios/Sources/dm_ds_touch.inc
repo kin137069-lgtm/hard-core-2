@@ -15,16 +15,27 @@
 //   LOCK=RS  MENU=Plus  small: minus, 2H=X, L3, small D-pad.
 //   Menus: USE (B) confirms, ROLL (A) goes back, as the game maps them.
 //   Dynamic left stick: touch the left-bottom area, the stick centres
-//   where the finger lands. Camera: bazomba bit-by-bit delta model
-//   (tmp369 ios_touch.cpp/ios_input.cpp): per move event
-//   dx = x - lastX, dy = y - lastY (pt, anchor = last event), summed
-//   into an accumulator; dsTick (60 Hz run-loop timer) drains it once
-//   per tick: rx = clamp(K * SENS * sum dx), ry = clamp(-K * SENS *
-//   sum dy), one published sample, then zero if no new delta. No
-//   radius, deadzone, dt scaling, decay or inertia: a still finger
-//   publishes 0 and the camera freezes; lift keeps pending delta for
-//   the next drain, then 0. Saturated excess stays queued as
-//   remainder (never discarded), fractional remainder carried.
+//   where the finger lands. Camera: bazomba delta model (tmp369
+//   ios_touch.cpp/ios_input.cpp): per move event dx = x - lastX,
+//   dy = y - lastY (pt, anchor = last event), summed into a pool.
+//   Bazomba polls that pool once per game frame; here the guest only
+//   reads the current published axis level (hle_hid fill(), no axis
+//   history/latch), so a one-tick impulse from the old 60 Hz NSTimer
+//   drain could fall between two guest reads (delta lost, rx=0 at
+//   sample) or be read twice when guest fps != timer rate / phase
+//   drifts -- the choppy view. So the drain runs on a CADisplayLink
+//   (vsync phase, as close to the guest frame as the touch side can
+//   get; dsTick's timer is now only its bootstrap/watchdog) and
+//   publishes a velocity LEVEL, not an impulse: each display frame
+//   releases dt/H of the pool (H = 2 display frames), axis =
+//   clamp(K * SENS * pool / (60 * H)) held until the next frame.
+//   Steady drag gives the same gain as before (full at 606 pt/s at
+//   SENS 1.8); a guest reading at any rate/phase samples the smoothed
+//   velocity, so missed/double reads no longer lose or double delta.
+//   No radius/deadzone/inertia: still finger or lift -> pool decays
+//   to exactly 0 within ~4 frames and the camera freezes/stops.
+//   Saturated excess stays queued as remainder (never discarded),
+//   fractional remainder carried in the pool.
 //   One view touch, buttons own their touches (no slide-aim).
 //   Diamond/shoulders hidden.
 
@@ -43,6 +54,14 @@ volatile uint64_t dm_ds_cam_moves, dm_ds_cam_lat_us_total, dm_ds_cam_lat_us_max;
 volatile int32_t dm_ds_cam_rx_now, dm_ds_cam_ry_now;
 volatile int64_t dm_ds_cam_drain_dx_milli, dm_ds_cam_drain_dy_milli;
 volatile int32_t dm_ds_cam_rem_x_milli, dm_ds_cam_rem_y_milli;
+// Drain timing (display-link frames): interval + jitter vs the link's
+// own duration, zero-axis drains while a drag/pool was live (the old
+// pulse-zero aliasing), stale-pool clears after a >250 ms stall.
+// Printed by the periodic [ds-input] cam-drain line below; the [ds]
+// renderer line can adopt these weak externs later.
+volatile uint64_t dm_ds_cam_drain_n, dm_ds_cam_dt_us_total, dm_ds_cam_dt_us_max;
+volatile uint64_t dm_ds_cam_jit_us_total, dm_ds_cam_jit_us_max;
+volatile uint64_t dm_ds_cam_zero_n, dm_ds_cam_stale_n;
 
 static CAShapeLayer *ds_key[DS_N], *ds_lab_bg;
 static CATextLayer *ds_lab[DS_N];
@@ -50,9 +69,12 @@ static CAShapeLayer *ds_ring, *ds_knob, *ds_dpad[4];
 static BOOL ds_layers_ready;
 static CGPoint ds_stick_origin, ds_stick_now, ds_cam_last;
 static BOOL ds_stick_active, ds_cam_active;
-static double ds_cam_pending_ts;   // oldest undrained move timestamp
-static double ds_cam_acc_x, ds_cam_acc_y;   // summed pt deltas + remainder
+static double ds_cam_pending_ts;   // oldest move not yet first-released
+static double ds_cam_acc_x, ds_cam_acc_y;   // pt pool: deltas + remainder
 static int32_t ds_cam_rx, ds_cam_ry;
+static CADisplayLink *ds_cam_link;          // vsync drain (dsTick bootstraps)
+static __weak id ds_cam_link_owner;         // pad instance the link targets
+static double ds_cam_last_drain_ts;         // last display-frame drain time
 static uint64_t ds_btn_bits, ds_dpad_bits;
 
 - (BOOL)dsEnabled {
@@ -92,7 +114,7 @@ static uint64_t ds_btn_bits, ds_dpad_bits;
         const char *e = getenv("DM_DS_CAM_K");
         k = e && atof(e) > 0 ? (CGFloat)atof(e) : 1800;
         if (k < 10) k = 10; if (k > 20000) k = 20000;
-        LOG("[ds-input] camera delta model K=%.1f SENS=%.3f full_at=%.2fpt/tick (DM_DS_CAM_K/DM_DS_CAM_SENS tune)",
+        LOG("[ds-input] camera delta model K=%.1f SENS=%.3f full_at=%.2fpt/frame60 (DM_DS_CAM_K/DM_DS_CAM_SENS tune)",
             (double)k, (double)[self dsSens], 32767.0 / (k * [self dsSens]));
     }
     return k;
@@ -283,7 +305,7 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             ly = (int32_t)lrint(-dy * m * 32767);
         }
     }
-    // Camera axis is owned by dsTick's drain (bazomba poll model);
+    // Camera axis is owned by the display-link drain (above);
     // dsRecompute only republishes the current drained sample beside
     // stick/buttons, it never recomputes or extends it.
     dm_ds_cam_rx_now = ds_cam_rx;
@@ -298,42 +320,133 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
     publish();
     [self dsRefresh];
 }
-- (void)dsTick {
-    // Bazomba IOS_PollMouseDelta drain, once per 60 Hz tick: publish
-    // one axis sample from the summed pt deltas, carry any saturated
-    // remainder queued for later ticks, zero when nothing arrived
-    // (still finger = frozen camera, lift = 0 after pending drains).
-    if (![self dsEnabled] || _padOff) return;
+- (void)dsCamDrainAt:(double)now duration:(double)dur {
+    // One display frame of the fractional drain (see header): release
+    // dt/H of the pt pool as a held velocity level, H = 2 frames:
+    // axis = gain * pool / (60*H): dt cancels, so timer/display
+    // jitter changes neither speed nor total delta; the guest
+    // integrating axis*its_dt recovers the finger's pt at any fps.
+    if (![self dsEnabled]) return;
+    if (_padOff) {   // never leave a held level spinning behind the pad
+        if (ds_cam_rx || ds_cam_ry) { ds_cam_rx = ds_cam_ry = 0; [self dsRecompute]; }
+        ds_cam_last_drain_ts = now;
+        return;
+    }
+    if (dur <= 0 || dur > 0.05) dur = 1.0 / 60;
+    double raw_dt = ds_cam_last_drain_ts ? now - ds_cam_last_drain_ts : dur;
+    if (raw_dt < 0) raw_dt = dur;
+    ds_cam_last_drain_ts = now;
+    if (raw_dt > 0.25) {   // stall/background: stale pool must not spin
+        ds_cam_acc_x = ds_cam_acc_y = 0; ds_cam_pending_ts = 0;
+        dm_ds_cam_rem_x_milli = dm_ds_cam_rem_y_milli = 0;
+        dm_ds_cam_stale_n++;
+        if (ds_cam_rx || ds_cam_ry) { ds_cam_rx = ds_cam_ry = 0; [self dsRecompute]; }
+        return;
+    }
+    double dt = fmin(fmax(raw_dt, 0.004), 0.05);
+    dm_ds_cam_drain_n++;
+    uint64_t dt_us = (uint64_t)(raw_dt * 1e6), jit_us = (uint64_t)(fabs(raw_dt - dur) * 1e6);
+    dm_ds_cam_dt_us_total += dt_us;
+    if (dt_us > dm_ds_cam_dt_us_max) dm_ds_cam_dt_us_max = dt_us;
+    dm_ds_cam_jit_us_total += jit_us;
+    if (jit_us > dm_ds_cam_jit_us_max) dm_ds_cam_jit_us_max = jit_us;
     CGFloat gain = [self dsCamK] * [self dsSens];
-    double want_x = gain * ds_cam_acc_x, want_y = -gain * ds_cam_acc_y;
+    double horizon = 2.0 * dur;
+    double want_x = gain * ds_cam_acc_x / (60 * horizon);
+    double want_y = -gain * ds_cam_acc_y / (60 * horizon);
     int32_t rx = (int32_t)lrint(fmax(-32767, fmin(32767, want_x)));
     int32_t ry = (int32_t)lrint(fmax(-32767, fmin(32767, want_y)));
-    double used_x = rx / gain, used_y = -ry / gain;
+    // pt this frame's level accounts for; capped at the pool so a
+    // long frame cannot overshoot/flip it, saturated excess (rx
+    // clamped) simply stays queued for later frames.
+    double used_x = rx * 60 * dt / gain, used_y = -ry * 60 * dt / gain;
+    if (fabs(used_x) > fabs(ds_cam_acc_x)) used_x = ds_cam_acc_x;
+    if (fabs(used_y) > fabs(ds_cam_acc_y)) used_y = ds_cam_acc_y;
     dm_ds_cam_drain_dx_milli += (int64_t)lrint(used_x * 1000);
     dm_ds_cam_drain_dy_milli += (int64_t)lrint(used_y * 1000);
     ds_cam_acc_x -= used_x; ds_cam_acc_y -= used_y;
-    if (fabs(ds_cam_acc_x) < 1e-9) ds_cam_acc_x = 0;
-    if (fabs(ds_cam_acc_y) < 1e-9) ds_cam_acc_y = 0;
+    if (fabs(ds_cam_acc_x) < 0.001) ds_cam_acc_x = 0;   // <0.001pt: frozen exactly
+    if (fabs(ds_cam_acc_y) < 0.001) ds_cam_acc_y = 0;
     dm_ds_cam_rem_x_milli = (int32_t)lrint(ds_cam_acc_x * 1000);
     dm_ds_cam_rem_y_milli = (int32_t)lrint(ds_cam_acc_y * 1000);
+    if (!rx && !ry && (ds_cam_active || ds_cam_acc_x || ds_cam_acc_y))
+        dm_ds_cam_zero_n++;   // pulse-zero aliasing counter (want ~0 mid-drag)
     if ((rx || ry) && ds_cam_pending_ts > 0) {
-        double lat = CACurrentMediaTime() - ds_cam_pending_ts;
+        double lat = now - ds_cam_pending_ts;   // move -> first release
         if (lat >= 0 && lat < 1) {
             uint64_t us = (uint64_t)(lat * 1e6);
             dm_ds_cam_moves++;
             dm_ds_cam_lat_us_total += us;
             if (us > dm_ds_cam_lat_us_max) dm_ds_cam_lat_us_max = us;
         }
+        ds_cam_pending_ts = 0;
     }
     if (!ds_cam_acc_x && !ds_cam_acc_y) ds_cam_pending_ts = 0;
-    if (rx == ds_cam_rx && ry == ds_cam_ry && !rx && !ry) return;
+    static uint64_t log_n, log_live;
+    if (rx || ry) log_live++;
+    if (++log_n >= 300) {   // ~5 s: drain timing proof, only if camera used
+        if (log_live && [self dsLogOn] && dm_ds_cam_drain_n)
+            LOG("[ds-input] cam-drain n=%llu dt_avg=%.2fms dt_max=%.2fms jit_avg=%.2fms jit_max=%.2fms zero=%llu stale=%llu rx=%d ry=%d pool=%.2f,%.2fpt",
+                (unsigned long long)dm_ds_cam_drain_n,
+                dm_ds_cam_dt_us_total / 1000.0 / dm_ds_cam_drain_n,
+                dm_ds_cam_dt_us_max / 1000.0,
+                dm_ds_cam_jit_us_total / 1000.0 / dm_ds_cam_drain_n,
+                dm_ds_cam_jit_us_max / 1000.0,
+                (unsigned long long)dm_ds_cam_zero_n,
+                (unsigned long long)dm_ds_cam_stale_n, rx, ry,
+                ds_cam_acc_x, ds_cam_acc_y);
+        log_n = log_live = 0;
+    }
+    if (rx == ds_cam_rx && ry == ds_cam_ry) return;   // level already published
     ds_cam_rx = rx; ds_cam_ry = ry;
     [self dsRecompute];
+}
+- (void)dsCamFrame:(CADisplayLink *)link {
+    [self dsCamDrainAt:link.timestamp duration:link.duration];
+}
+- (void)dsTick {
+    // Heartbeat from the stock 60 Hz run-loop timer (overlay hook):
+    // bootstrap/own the CADisplayLink drain, never drain here while
+    // it lives (that was the aliasing source). Fallback drain only
+    // if no link could be created.
+    if (![self dsEnabled]) return;
+    if (ds_cam_link && ds_cam_link_owner != self) {
+        [ds_cam_link invalidate]; ds_cam_link = nil;   // pad was recreated
+    }
+    if (!ds_cam_link) {
+        ds_cam_link = [CADisplayLink displayLinkWithTarget:self
+                                                  selector:@selector(dsCamFrame:)];
+        if (ds_cam_link) {
+            ds_cam_link_owner = self;
+            if (@available(iOS 15.0, *))
+                ds_cam_link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+            else
+                ds_cam_link.preferredFramesPerSecond = 60;
+            [ds_cam_link addToRunLoop:NSRunLoop.mainRunLoop
+                              forMode:NSRunLoopCommonModes];
+            ds_cam_last_drain_ts = 0;
+            LOG("[ds-input] camera drain on CADisplayLink (vsync, fractional velocity level)");
+        }
+    }
+    if (!ds_cam_link) { [self dsCamDrainAt:CACurrentMediaTime() duration:1.0 / 60]; return; }
+    if (ds_cam_link.paused && !_padOff) ds_cam_link.paused = NO;
+    // Watchdog: link stopped (window gone) but timer still runs and a
+    // level is held -> zero it rather than spin the guest camera.
+    if ((ds_cam_rx || ds_cam_ry) && ds_cam_last_drain_ts &&
+        CACurrentMediaTime() - ds_cam_last_drain_ts > 0.25) {
+        ds_cam_acc_x = ds_cam_acc_y = 0; ds_cam_pending_ts = 0;
+        dm_ds_cam_rem_x_milli = dm_ds_cam_rem_y_milli = 0;
+        dm_ds_cam_stale_n++;
+        ds_cam_rx = ds_cam_ry = 0;
+        [self dsRecompute];
+    }
 }
 - (void)dsResetState {
     ds_stick_active = ds_cam_active = NO;
     ds_cam_rx = ds_cam_ry = 0;
     ds_cam_acc_x = ds_cam_acc_y = 0; ds_cam_pending_ts = 0;
+    ds_cam_last_drain_ts = 0;
+    if (ds_cam_link_owner == self) ds_cam_link.paused = YES;   // dsTick resumes
     dm_ds_cam_rem_x_milli = dm_ds_cam_rem_y_milli = 0;
     ds_btn_bits = ds_dpad_bits = 0;
 }
@@ -391,7 +504,7 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
         if (c == DS_C_STICK) { ds_stick_active = NO; [self dsInputLog:"stick end"]; }
         if (c == DS_C_CAM) {
             // Lift: owner released only; pending delta/remainder stay
-            // queued and drain on later ticks, then axis is 0.
+            // queued and spread over the next ~4 frames, then axis is 0.
             ds_cam_active = NO;
             [self dsInputLog:"camera end"];
         }

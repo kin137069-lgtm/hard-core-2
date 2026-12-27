@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 13
+OVERLAY_VERSION = 14
 
 
 def say(message):
@@ -562,7 +562,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-cambao overlay=13 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=14 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
@@ -673,6 +673,95 @@ def classic_engine(cache):
                     ('dm/ios/Sources/DmGamepad.m', '@"\u5239\u8f66"', '@"Brake"'),
                     ):
                 replace_all(rel, old, new)
+
+            # Direct launch + in-game SETTINGS button (overlay v14,
+            # Hamza 2026-12-27: "IPA launch to game directly, first tab
+            # becomes a SETTINGS button on in-game controls"; English
+            # pre-settings above stay guarded). Build-script injection
+            # only: dm_ds_touch.inc is NOT touched (camera work there
+            # is concurrent), the button lives in front_ios.m above
+            # the pad. Flow: viewDidAppear -> dm_show_launcher returns
+            # false on the first call after apply() (the exact env +
+            # saved choices Play used to set, logged per setting), so
+            # startGame runs at once and the bake gate still holds the
+            # guest boot (dm_bake_gate_then_boot in startGame). The
+            # SETTINGS button calls dm_show_launcher again; the Swift
+            # side then presents the same English settings screen over
+            # the running game, and its Play button dismisses back to
+            # the game (launcher_done -> startGame, which no-ops while
+            # self.game exists). Settings changed in game are saved
+            # and setenv-ed by apply(); ones the host reads only at
+            # boot take effect next launch. Opt-outs: DM_DS_LAUNCHER=1
+            # or DM_LAUNCHER=1 restores the old first-screen launcher
+            # (button still added); DM_LAUNCHER=0 keeps its exact old
+            # meaning (applySaved, no screen); DM_DS_SETTINGS_BTN=0
+            # hides the button.
+            replace('dm/ios/Sources/Launcher.swift',
+                    '// Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher\n'
+                    '@_cdecl("dm_show_launcher")',
+                    '// Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher\n'
+                    '// hard core 2: the first call boots straight into the game (below); the in-game SETTINGS button calls again and gets the screen.\n'
+                    'private var dmDirectLaunchDone = false\n'
+                    '@_cdecl("dm_show_launcher")')
+            replace('dm/ios/Sources/Launcher.swift',
+                    '    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\\n", stderr); LauncherModel(file.settings).applySaved(); return false }',
+                    '    let dmEnv = ProcessInfo.processInfo.environment\n'
+                    '    if dmEnv["DM_LAUNCHER"] == "0" && !dmDirectLaunchDone { dmDirectLaunchDone = true; fputs("launcher: off (DM_LAUNCHER=0)\\n", stderr); LauncherModel(file.settings).applySaved(); return false }   // first call only: the SETTINGS button still opens the screen\n'
+                    '    if !dmDirectLaunchDone && dmEnv["DM_DS_LAUNCHER"] != "1" && dmEnv["DM_LAUNCHER"] != "1" {\n'
+                    '        dmDirectLaunchDone = true   // direct launch: no first tab, settings behind the in-game SETTINGS button\n'
+                    '        fputs("launcher: direct launch to game (English settings behind the in-game SETTINGS button; DM_DS_LAUNCHER=1 restores the first-screen launcher)\\n", stderr)\n'
+                    '        LauncherModel(file.settings).apply()   // the exact env + saved choices Play set before\n'
+                    '        return false\n'
+                    '    }\n'
+                    '    let dmReopen = dmDirectLaunchDone   // SETTINGS button over the running game, not first launch\n'
+                    '    dmDirectLaunchDone = true')
+            replace('dm/ios/Sources/Launcher.swift',
+                    '    fputs("launcher: \\(file.settings.count) settings shown\\n", stderr)',
+                    '    fputs("launcher: \\(file.settings.count) settings shown\\(dmReopen ? " (in-game SETTINGS; Play returns to the game, boot-read settings apply next launch)" : "")\\n", stderr)')
+            replace('dm/ios/Sources/front_ios.m',
+                    '@property (nonatomic, strong) UILabel *fps;',
+                    '@property (nonatomic, strong) UILabel *fps;\n'
+                    '@property (nonatomic, strong) UIButton *dsSettings;   // hard core 2 SETTINGS button over the controls (DM_DS_SETTINGS_BTN=0 hides it)')
+            replace('dm/ios/Sources/front_ios.m',
+                    '    self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected\n'
+                    '    if (self.fps) [self.view addSubview:self.fps];',
+                    '    self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected\n'
+                    '    if (self.fps) [self.view addSubview:self.fps];\n'
+                    '    if (!getenv("DM_DS_SETTINGS_BTN") || strcmp(getenv("DM_DS_SETTINGS_BTN"), "0")) {\n'
+                    '        // SETTINGS replaces the old first launcher tab: top-centre pill above the pad (the top row keys sit at the corners), frame in viewDidLayoutSubviews.\n'
+                    '        self.dsSettings = [UIButton buttonWithType:UIButtonTypeCustom];\n'
+                    '        [self.dsSettings setTitle:@"SETTINGS" forState:UIControlStateNormal];\n'
+                    '        [self.dsSettings setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];\n'
+                    '        self.dsSettings.titleLabel.font = [UIFont boldSystemFontOfSize:13];\n'
+                    '        self.dsSettings.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];\n'
+                    '        self.dsSettings.layer.cornerRadius = 17;\n'
+                    '        self.dsSettings.layer.borderWidth = 1;\n'
+                    '        self.dsSettings.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;\n'
+                    '        [self.dsSettings addTarget:self action:@selector(dsOpenSettings) forControlEvents:UIControlEventTouchUpInside];\n'
+                    '        [self.view addSubview:self.dsSettings];\n'
+                    '        LOG("front end: SETTINGS button on the controls (English settings over the game; DM_DS_SETTINGS_BTN=0 hides it)");\n'
+                    '    }')
+            replace('dm/ios/Sources/front_ios.m',
+                    '- (void)viewDidLayoutSubviews {\n'
+                    '    [super viewDidLayoutSubviews];\n'
+                    '    CGRect b = self.view.bounds; if (!self.game) return;',
+                    '- (void)dsOpenSettings {   // SETTINGS button: the English settings screen over the running game; Play dismisses back (launcher_done -> startGame no-ops, the game view exists)\n'
+                    '    if (self.presentedViewController) return;\n'
+                    '    LOG("front end: SETTINGS button: opening English settings over the game");\n'
+                    '    if (!dm_show_launcher((__bridge void *)self, launcher_done))\n'
+                    '        LOG("[RED] front end: SETTINGS button: no settings screen available (dm/launcher.json missing or unreadable)");\n'
+                    '}\n'
+                    '- (void)viewDidLayoutSubviews {\n'
+                    '    [super viewDidLayoutSubviews];\n'
+                    '    CGRect b = self.view.bounds; if (!self.game) return;\n'
+                    '    if (self.dsSettings) {   // top-centre, clear of minus/L3/2H (left) and MENU (right); u as in the fps row below\n'
+                    '        CGRect s = UIEdgeInsetsInsetRect(b, self.view.safeAreaInsets); CGFloat u = MIN(b.size.height / 430.0, 1.3);\n'
+                    '        CGFloat w = 118 * u, h = 34 * u;\n'
+                    '        self.dsSettings.frame = CGRectMake(floor(CGRectGetMidX(b) - w / 2), floor(CGRectGetMinY(s) + 10 * u), w, h);\n'
+                    '        self.dsSettings.titleLabel.font = [UIFont boldSystemFontOfSize:13 * u];\n'
+                    '        self.dsSettings.layer.cornerRadius = h / 2;\n'
+                    '        [self.view bringSubviewToFront:self.dsSettings];\n'
+                    '    }')
 
             pairs = (
                 ('dm/gfx/tools/dmsh_legacy_atomic.py', 'dm/gfx/tools/dmsh_legacy_atomic.py'),

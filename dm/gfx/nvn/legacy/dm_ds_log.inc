@@ -10,7 +10,16 @@
 //      thermal bc_tex_mb archive hit/miss/added deltas input
 //      samples/presses/camera_drags deltas draws delta
 //      cond_skip/cond_draw (conditional-render blocks) prim_fail
-// [ds-spike] frame= ft_ms= (max 1/s)
+// [ds-spike] frame= ft_ms= + per-frame-interval attribution deltas
+//      (archive miss/added, pipeline compile n/ms, shader lib n/ms,
+//      upload MB/ms, draws) and a labelled cause guess (max 1/s).
+//      Proven need (2026-12-27 cambao log): spikes50=79 and heavy-area
+//      p95=45ms with dmiss=0 in some windows, so compile alone does not
+//      explain the lag; draws/frame and uploads must be separated.
+// [ds-verify] per 300 frames: runtime pipelines added/missed SINCE the
+//      gate baseline (first stat). On a second launch with recorded
+//      exact rows baked in the gate these must trend to 0; a rising
+//      runtime_new_added is the proof the gate/archive did not hold.
 // [ds-black] first pipeline failure vs first gameplay frame timestamps,
 //      conditional-render summary. No brightness/gamma faking anywhere.
 
@@ -55,6 +64,20 @@ static uint64_t ds_prev_prim_sub, ds_prev_prim_rej;
 static uint64_t ds_first_fail_ns, ds_first_gameplay_ns, ds_prim_fails;
 static uint64_t ds_cond_unknown;   // ds_cond_skip/draw declared at the mtl_set_frame hook
 static uint64_t ds_prev_cond_skip, ds_prev_cond_draw;
+// Spike attribution + second-launch verification counters. g_bp_* are
+// declared before this include in the classic renderer; dm_bake_ram_log
+// is declared by the overlay prologue (it also drives exact-pipeline
+// recording, throttled inside dm_bake.inc).
+typedef struct { uint64_t hit, miss, added, pso_n, pso_ns, lib_n, lib_ns, up_bytes, up_ns, draws; } ds_counters;
+static ds_counters ds_prev_frame_c, ds_base_c;
+static int ds_have_prev_frame, ds_have_base;
+static uint64_t ds_prev_bc, ds_prev_pso_n, ds_prev_pso_ns;
+static uint64_t ds_spike_compile, ds_spike_upload, ds_spike_draws, ds_spike_other;
+static ds_counters ds_snapshot(void) {
+    nvn_cache_status cs; nvn_cache_snapshot(&cs);
+    return (ds_counters){cs.hits, cs.misses, cs.added, g_bp_pso_n, g_bp_pso_ns,
+                         g_bp_lib_n, g_bp_lib_ns, g_bp_up_bytes, g_up_total_ns, g_stat_draw};
+}
 
 static void dm_ds_black_note(const char *what, const char *detail) {
     if (!dm_ds_log_on()) return;
@@ -67,11 +90,15 @@ static void dm_ds_black_note(const char *what, const char *detail) {
     }
     ds_prim_fails++;
 }
-// Called from OP_RENDER_COND replay (overlay hook).
+// Called from OP_RENDER_COND replay (overlay hook), i.e. on the submit
+// thread: also the safe thread to poll g_pso for exact-pipeline
+// recording (dm_bake.inc refuses to iterate it off the submit thread).
 static void dm_ds_cond_note(int would_skip, int known) {
     if (!known) ds_cond_unknown++;
     else if (would_skip) ds_cond_skip++;
     else ds_cond_draw++;
+    static uint64_t notes;
+    if ((++notes & 511) == 0) dm_bake_ram_log(atomic_load(&g_cur_frame));
 }
 static int ds_cmp_u32(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
@@ -112,24 +139,70 @@ static uint64_t ds_bc_tex_mb(void) {
 // Per-frame hook (mtl_set_frame overlay): frame time + spike + the
 // first-gameplay-frame mark (first frame with a real draw count).
 static void dm_ds_log_frame(uint64_t frame) {
+    // Exact-pipeline recording cadence (throttled + thread-checked in
+    // dm_bake.inc); runs even with DM_DS_LOG=0.
+    if (frame && frame % 60 == 0) dm_bake_ram_log(frame);
+    if (!ds_have_base && frame) {
+        // Gate baseline at the first presented frame: everything the
+        // bake/warm added before gameplay is not a runtime miss, and
+        // pipelines created in frames 1..300 still count as runtime.
+        nvn_cache_status cs; nvn_cache_snapshot(&cs);
+        ds_have_base = 1;
+        ds_base_c = (ds_counters){cs.hits, cs.misses, cs.added, g_bp_pso_n, g_bp_pso_ns,
+                                  g_bp_lib_n, g_bp_lib_ns, g_bp_up_bytes, g_up_total_ns, g_stat_draw};
+        ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
+        ds_prev_draw = g_stat_draw; ds_prev_bc = ds_bc_tex_mb();
+        ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;
+        if (dm_ds_log_on())
+            MLOG("[ds-verify] baseline frame=%llu archive loaded=%d hits=%llu misses=%llu added=%llu "
+                 "saved=%llu write_failed=%d disabled=%d (runtime_new must trend to 0 on later launches)",
+                 (unsigned long long)frame, cs.loaded, (unsigned long long)cs.hits,
+                 (unsigned long long)cs.misses, (unsigned long long)cs.added,
+                 (unsigned long long)cs.saved, cs.write_failed, cs.disabled);
+    }
     if (!dm_ds_log_on()) return;
     uint64_t now = bp_now();
+    ds_counters cur = ds_snapshot();
     if (ds_last_frame_ns && frame > ds_frame_seen) {
         uint64_t dt = now - ds_last_frame_ns;
         if (dt < 2000000000ull) {   // ignore background gaps
             ds_ft_us[frame % DS_FT_RING] = (uint32_t)(dt / 1000);
             if (dt > 50000000ull) {
                 ds_spikes++;
+                // Attribution for THIS frame interval: what the submit
+                // path actually did while the frame was late.
+                uint64_t dmiss = ds_have_prev_frame ? cur.miss - ds_prev_frame_c.miss : 0;
+                uint64_t dadded = ds_have_prev_frame ? cur.added - ds_prev_frame_c.added : 0;
+                uint64_t dpso = ds_have_prev_frame ? cur.pso_n - ds_prev_frame_c.pso_n : 0;
+                double pso_ms = ds_have_prev_frame ? (cur.pso_ns - ds_prev_frame_c.pso_ns) / 1e6 : 0;
+                uint64_t dlib = ds_have_prev_frame ? cur.lib_n - ds_prev_frame_c.lib_n : 0;
+                double lib_ms = ds_have_prev_frame ? (cur.lib_ns - ds_prev_frame_c.lib_ns) / 1e6 : 0;
+                double up_mb = ds_have_prev_frame ? (cur.up_bytes - ds_prev_frame_c.up_bytes) / 1048576.0 : 0;
+                double up_ms = ds_have_prev_frame ? (cur.up_ns - ds_prev_frame_c.up_ns) / 1e6 : 0;
+                uint64_t ddraws = ds_have_prev_frame ? cur.draws - ds_prev_frame_c.draws : 0;
+                const char *cause = "gpu-or-game";
+                if (pso_ms >= 10.0 || lib_ms >= 10.0 || dmiss >= 3) { cause = "compile"; ds_spike_compile++; }
+                else if (up_ms >= 10.0 || up_mb >= 4.0) { cause = "upload"; ds_spike_upload++; }
+                else if (ddraws >= 1200) { cause = "draws"; ds_spike_draws++; }
+                else ds_spike_other++;
                 if (now - ds_last_spike_log_ns >= 1000000000ull) {
                     ds_last_spike_log_ns = now;
-                    MLOG("[ds-spike] frame=%llu ft=%.1fms draws=%llu footprint=%lluMB",
+                    MLOG("[ds-spike] frame=%llu ft=%.1fms draws=%llu ddraws=%llu footprint=%lluMB "
+                         "bc_tex=%lluMB thermal=%ld archive dmiss=%llu dadded=%llu "
+                         "pso_compile n=%llu ms=%.1f lib n=%llu ms=%.1f upload mb=%.2f ms=%.1f cause_guess=%s",
                          (unsigned long long)frame, dt / 1e6,
-                         (unsigned long long)g_stat_draw,
-                         (unsigned long long)ds_footprint_mb());
+                         (unsigned long long)g_stat_draw, (unsigned long long)ddraws,
+                         (unsigned long long)ds_footprint_mb(),
+                         (unsigned long long)ds_bc_tex_mb(),
+                         (long)NSProcessInfo.processInfo.thermalState,
+                         (unsigned long long)dmiss, (unsigned long long)dadded,
+                         (unsigned long long)dpso, pso_ms,
+                         (unsigned long long)dlib, lib_ms, up_mb, up_ms, cause);
                 }
             }
         }
     }
+    ds_prev_frame_c = cur; ds_have_prev_frame = 1;
     ds_last_frame_ns = now; ds_frame_seen = frame;
     if (!ds_first_gameplay_ns && g_stat_draw > 200) {
         ds_first_gameplay_ns = now;
@@ -152,6 +225,23 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
     double mx = n ? sorted[n - 1] / 1000.0 : 0;
     double fps = p50 > 0 ? 1000.0 / p50 : 0;
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
+    uint64_t bc_mb = ds_bc_tex_mb();
+    if (!ds_have_base) {
+        // Fallback baseline if the frame hook never ran. Without a
+        // baseline the first [ds] line reported the whole bake as
+        // dmiss/dadded (2026-12-27 log: dmiss=1723 at frame 300).
+        ds_have_base = 1;
+        ds_base_c = (ds_counters){cs.hits, cs.misses, cs.added, g_bp_pso_n, g_bp_pso_ns,
+                                  g_bp_lib_n, g_bp_lib_ns, g_bp_up_bytes, g_up_total_ns, g_stat_draw};
+        ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
+        ds_prev_draw = g_stat_draw; ds_prev_bc = bc_mb;
+        ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;
+        MLOG("[ds-verify] baseline frame=%llu archive loaded=%d hits=%llu misses=%llu added=%llu "
+             "saved=%llu write_failed=%d disabled=%d (runtime_new must trend to 0 on later launches)",
+             frame, cs.loaded, (unsigned long long)cs.hits, (unsigned long long)cs.misses,
+             (unsigned long long)cs.added, (unsigned long long)cs.saved,
+             cs.write_failed, cs.disabled);
+    }
     unsigned long long avail = 0;
 #if TARGET_OS_IPHONE
     avail = (unsigned long long)(os_proc_available_memory() >> 20);
@@ -175,7 +265,7 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (unsigned long long)ds_footprint_mb(), rss_mb, avail,
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
          (long)NSProcessInfo.processInfo.thermalState,
-         (unsigned long long)ds_bc_tex_mb(),
+         (unsigned long long)bc_mb,
          (unsigned long long)(cs.hits - ds_prev_hit),
          (unsigned long long)(cs.misses - ds_prev_miss),
          (unsigned long long)(cs.added - ds_prev_added),
@@ -197,6 +287,24 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (&dm_ds_cam_lat_us_max ? dm_ds_cam_lat_us_max : 0) / 1000.0,
          (unsigned long long)(dm_prim_subdraws - ds_prev_prim_sub),
          (unsigned long long)(dm_prim_gate_rejects - ds_prev_prim_rej));
+    MLOG("[ds-verify] frame=%llu runtime_new_added=%llu dadded300=%llu runtime_miss=%llu dmiss300=%llu "
+         "archive saved=%llu write_failed=%d loaded=%d pso_compile300 n=%llu ms=%.1f "
+         "draws_per_frame=%.0f bc_tex=%lluMB dbc300=%lldMB spikes50=%llu "
+         "spike_causes compile=%llu upload=%llu draws=%llu gpu-or-game=%llu",
+         frame,
+         (unsigned long long)(cs.added - ds_base_c.added),
+         (unsigned long long)(cs.added - ds_prev_added),
+         (unsigned long long)(cs.misses - ds_base_c.miss),
+         (unsigned long long)(cs.misses - ds_prev_miss),
+         (unsigned long long)cs.saved, cs.write_failed, cs.loaded,
+         (unsigned long long)(g_bp_pso_n - ds_prev_pso_n),
+         (g_bp_pso_ns - ds_prev_pso_ns) / 1e6,
+         (g_stat_draw - ds_prev_draw) / 300.0,
+         (unsigned long long)bc_mb, (long long)bc_mb - (long long)ds_prev_bc,
+         (unsigned long long)ds_spikes,
+         (unsigned long long)ds_spike_compile, (unsigned long long)ds_spike_upload,
+         (unsigned long long)ds_spike_draws, (unsigned long long)ds_spike_other);
+    ds_prev_bc = bc_mb; ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;
     ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
     ds_prev_samples = samples; ds_prev_presses = presses; ds_prev_drags = drags;
     ds_prev_cam_moves = cam_moves; ds_prev_cam_lat = cam_lat;
