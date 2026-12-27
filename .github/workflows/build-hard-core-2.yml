@@ -102,6 +102,9 @@ jobs:
           for zh in ('\u5f00\u59cb\u6e38\u620f', '\u4e91\u5b58\u6863', '\u6062\u590d\u5df2\u9a8c\u8bc1\u7684\u9ed8\u8ba4\u8bbe\u7f6e',
                      '\u53ef\u7528\u5185\u5b58', '\u5954\u8dd1', '\u7784\u51c6'):
               assert zh.encode() not in data, zh
+          c1 = [n for n in names if 'c1d0b7f1a8a50799_b.json' in n]
+          print('c1d0 json', c1, b'entry_p' in z.read(c1[0]) if c1 else None)
+          assert c1 and b'entry_p' in z.read(c1[0]), 'primitive_id-free entry missing'
           print('controls verify ok')
           PYEOF
       - name: upload IPA to private data repo only
