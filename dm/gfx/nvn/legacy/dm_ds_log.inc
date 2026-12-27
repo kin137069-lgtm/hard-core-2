@@ -19,6 +19,8 @@ static uint64_t g_stat_draw, g_stat_pass;   // tentative; defined below
 __attribute__((weak)) extern volatile uint64_t dm_ds_input_samples;
 __attribute__((weak)) extern volatile uint64_t dm_ds_input_presses;
 __attribute__((weak)) extern volatile uint64_t dm_ds_cam_drags;
+__attribute__((weak)) extern volatile uint64_t dm_ds_cam_moves, dm_ds_cam_lat_us_total, dm_ds_cam_lat_us_max;
+__attribute__((weak)) extern volatile int32_t dm_ds_cam_rx_now, dm_ds_cam_ry_now;
 
 static int dm_ds_log_on(void) {
     static int on = -1;
@@ -30,7 +32,7 @@ static uint32_t ds_ft_us[DS_FT_RING];
 static uint64_t ds_last_frame_ns, ds_frame_seen;
 static uint64_t ds_spikes, ds_last_spike_log_ns;
 static uint64_t ds_prev_draw, ds_prev_hit, ds_prev_miss, ds_prev_added;
-static uint64_t ds_prev_samples, ds_prev_presses, ds_prev_drags;
+static uint64_t ds_prev_samples, ds_prev_presses, ds_prev_drags, ds_prev_cam_moves, ds_prev_cam_lat;
 static uint64_t ds_first_fail_ns, ds_first_gameplay_ns, ds_prim_fails;
 static uint64_t ds_cond_unknown;   // ds_cond_skip/draw declared at the mtl_set_frame hook
 static uint64_t ds_prev_cond_skip, ds_prev_cond_draw;
@@ -137,10 +139,15 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
     uint64_t samples = &dm_ds_input_samples ? dm_ds_input_samples : 0;
     uint64_t presses = &dm_ds_input_presses ? dm_ds_input_presses : 0;
     uint64_t drags = &dm_ds_cam_drags ? dm_ds_cam_drags : 0;
+    uint64_t cam_moves = &dm_ds_cam_moves ? dm_ds_cam_moves : 0;
+    uint64_t cam_lat = &dm_ds_cam_lat_us_total ? dm_ds_cam_lat_us_total : 0;
+    uint64_t dcam_moves = cam_moves - ds_prev_cam_moves;
+    double cam_lat_avg_ms = dcam_moves ? (cam_lat - ds_prev_cam_lat) / 1000.0 / dcam_moves : 0;
     MLOG("[ds] frame=%llu fps=%.1f ft_ms p50=%.2f p95=%.2f max=%.2f spikes50=%llu "
          "footprint=%lluMB rss=%lluMB avail=%lluMB gpu=%lluMB thermal=%ld bc_tex=%lluMB "
          "archive dhit=%llu dmiss=%llu dadded=%llu input dsamples=%llu dpress=%llu dcamera=%llu "
-         "draws=%llu ddraws=%llu cond dskip=%llu ddraw=%llu unknown=%llu prim_fail=%llu",
+         "draws=%llu ddraws=%llu cond dskip=%llu ddraw=%llu unknown=%llu prim_fail=%llu "
+         "cam rx=%d ry=%d moves=%llu lat_avg=%.2fms lat_max=%.2fms",
          frame, fps, p50, p95, mx, (unsigned long long)ds_spikes,
          (unsigned long long)ds_footprint_mb(), rss_mb, avail,
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
@@ -157,9 +164,14 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (unsigned long long)(ds_cond_skip - ds_prev_cond_skip),
          (unsigned long long)(ds_cond_draw - ds_prev_cond_draw),
          (unsigned long long)ds_cond_unknown,
-         (unsigned long long)ds_prim_fails);
+         (unsigned long long)ds_prim_fails,
+         &dm_ds_cam_rx_now ? dm_ds_cam_rx_now : 0,
+         &dm_ds_cam_ry_now ? dm_ds_cam_ry_now : 0,
+         (unsigned long long)dcam_moves, cam_lat_avg_ms,
+         (&dm_ds_cam_lat_us_max ? dm_ds_cam_lat_us_max : 0) / 1000.0);
     ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
     ds_prev_samples = samples; ds_prev_presses = presses; ds_prev_drags = drags;
+    ds_prev_cam_moves = cam_moves; ds_prev_cam_lat = cam_lat;
     ds_prev_draw = g_stat_draw;
     ds_prev_cond_skip = ds_cond_skip; ds_prev_cond_draw = ds_cond_draw;
 }

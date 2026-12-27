@@ -13,9 +13,10 @@
 //   LOCK=RS  MENU=Plus  small: minus, 2H=X, L3, small D-pad.
 //   Menus: USE (B) confirms, ROLL (A) goes back, as the game maps them.
 //   Dynamic left stick: touch the left-bottom area, the stick centres
-//   where the finger lands. Camera: drag anywhere unclaimed; the right
-//   stick follows drag velocity and stops when the finger stops (no
-//   spring-back of the camera). The stock diamond/shoulders are hidden.
+//   where the finger lands. Camera: drag anywhere unclaimed,
+//   positional offset axis (full tilt 56u/sens, centre follows),
+//   immediate finger-follow, no velocity/decay lag, lift centres
+//   the axis and the camera stays. Diamond/shoulders hidden.
 
 enum { DS_C_BTN = 20, DS_C_DPAD, DS_C_STICK, DS_C_CAM };
 enum { DS_ATK, DS_ROLL, DS_HEAVY, DS_BLOCK, DS_PARRY, DS_USE, DS_ITEM,
@@ -28,12 +29,14 @@ static NSString *const ds_name[DS_N] = { @"ATK", @"ROLL", @"HEAVY", @"BLOCK",
 // Input counters read by the [ds] log line in the renderer (weak extern
 // there, so non-iOS builds without DmGamepad still link).
 volatile uint64_t dm_ds_input_samples, dm_ds_input_presses, dm_ds_cam_drags;
+volatile uint64_t dm_ds_cam_moves, dm_ds_cam_lat_us_total, dm_ds_cam_lat_us_max;
+volatile int32_t dm_ds_cam_rx_now, dm_ds_cam_ry_now;
 
 static CAShapeLayer *ds_key[DS_N], *ds_lab_bg;
 static CATextLayer *ds_lab[DS_N];
 static CAShapeLayer *ds_ring, *ds_knob, *ds_dpad[4];
 static BOOL ds_layers_ready;
-static CGPoint ds_stick_origin, ds_stick_now, ds_cam_last;
+static CGPoint ds_stick_origin, ds_stick_now, ds_cam_origin, ds_cam_now;
 static BOOL ds_stick_active, ds_cam_active;
 static double ds_cam_time;
 static int32_t ds_cam_rx, ds_cam_ry;
@@ -252,6 +255,33 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
             ly = (int32_t)lrint(-dy * m * 32767);
         }
     }
+    // Camera: positional drag (usual phone drag-look). Axis follows
+    // finger offset from where it landed, immediately, no velocity
+    // sampling, no decay queue: the old per-event-delta velocity axis
+    // (dx*1890, zeroed 70ms after the last event) stuttered whenever
+    // touch events batched and read as lag on device (Video_91).
+    // Full tilt at 56u/sens offset; centre follows past full tilt so
+    // a long drag keeps turning without lifting. Stop = axis holds
+    // only while offset held; lift = centred, camera stays.
+    if (ds_cam_active) {
+        CGFloat R = 56 * self.u / [self dsSens];
+        CGFloat ox = ds_cam_now.x - ds_cam_origin.x;
+        CGFloat oy = ds_cam_now.y - ds_cam_origin.y;
+        CGFloat d = hypot(ox, oy), dz = 3 * self.u;
+        if (d > R) {   // centre follows: keep offset at full tilt
+            ds_cam_origin.x += ox * (1 - R / d);
+            ds_cam_origin.y += oy * (1 - R / d);
+            ox *= R / d; oy *= R / d; d = R;
+        }
+        if (d <= dz) { ds_cam_rx = ds_cam_ry = 0; }
+        else {
+            CGFloat m = fmin((d - dz) / (R - dz), 1) / d;
+            ds_cam_rx = (int32_t)lrint(ox * m * 32767);
+            ds_cam_ry = (int32_t)lrint(-oy * m * 32767);
+        }
+    }
+    dm_ds_cam_rx_now = ds_cam_active ? ds_cam_rx : 0;
+    dm_ds_cam_ry_now = ds_cam_active ? ds_cam_ry : 0;
     dm_ds_input_samples++;
     pthread_mutex_lock(&g_mu);
     g_touch_face = btn & 0xf; g_touch_btn = dpad | (btn & ~0xfull);
@@ -262,12 +292,7 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
     publish();
     [self dsRefresh];
 }
-- (void)dsTick {   // camera velocity decay: finger stopped = stick centred, camera stays
-    if (![self dsEnabled] || !ds_cam_active) return;
-    if (CACurrentMediaTime() - ds_cam_time > 0.07 && (ds_cam_rx || ds_cam_ry)) {
-        ds_cam_rx = ds_cam_ry = 0;
-        [self dsRecompute];
-    }
+- (void)dsTick {   // positional camera needs no decay tick (see dsRecompute)
 }
 - (void)dsResetState {
     ds_stick_active = ds_cam_active = NO;
@@ -298,7 +323,7 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
         }
         if (!ds_cam_active) {   // anywhere unclaimed: camera drag
             [_owner setObject:@(DS_C_CAM) forKey:t];
-            ds_cam_active = YES; ds_cam_last = p;
+            ds_cam_active = YES; ds_cam_origin = ds_cam_now = p;
             ds_cam_rx = ds_cam_ry = 0; ds_cam_time = CACurrentMediaTime();
             dm_ds_cam_drags++;
             [self dsInputLog:"camera begin"];
@@ -312,11 +337,17 @@ static CGPathRef dsCircle(CGPoint c, CGFloat r) {
         int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == DS_C_STICK) ds_stick_now = p;
         else if (c == DS_C_CAM) {
-            CGFloat dx = p.x - ds_cam_last.x, dy = p.y - ds_cam_last.y;
-            ds_cam_last = p; ds_cam_time = CACurrentMediaTime();
-            CGFloat k = [self dsSens] * 1400;
-            ds_cam_rx = (int32_t)fmax(-32767, fmin(32767, dx * k));
-            ds_cam_ry = (int32_t)fmax(-32767, fmin(32767, -dy * k));
+            ds_cam_now = p; ds_cam_time = CACurrentMediaTime();
+            // touch timestamp -> axis publish latency (same clock:
+            // UITouch.timestamp and CACurrentMediaTime are both
+            // mach_absolute_time-based seconds).
+            double lat = CACurrentMediaTime() - t.timestamp;
+            if (lat >= 0 && lat < 1) {
+                uint64_t us = (uint64_t)(lat * 1e6);
+                dm_ds_cam_moves++;
+                dm_ds_cam_lat_us_total += us;
+                if (us > dm_ds_cam_lat_us_max) dm_ds_cam_lat_us_max = us;
+            }
         }
     }
     [self dsRecompute];

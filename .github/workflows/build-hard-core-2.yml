@@ -73,13 +73,13 @@ jobs:
           DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
           DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
           DM_SHOW_FPS=1 \
-          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-crashfix.ipa" \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-viewblack.ipa" \
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
       - name: verify controls build (metallibs, controls/English/log strings, no romfs)
         run: |
-          python3 - "$RUNNER_TEMP/out/hard-core-2-crashfix.ipa" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/out/hard-core-2-viewblack.ipa" <<'PYEOF'
           import sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = z.namelist()
@@ -93,7 +93,7 @@ jobs:
                     b'Building shaders (failed', b'phys_footprint',
                     b'hard core 2 touch controls on', b'DM_DS_TOUCH', b'DM_DS_CAM_SENS',
                     b'[ds] frame=', b'[ds-spike]', b'[ds-black]', b'[ds-input]',
-                    b'primitive_id fallback main0_p', b'DS frame timing baked words', b'[unified-log] ===== session start', b'runtime_write=never',
+                    b'main0_p retry UNDONE', b'cam rx=', b'lat_avg=', b'DS frame timing baked words', b'[unified-log] ===== session start', b'runtime_write=never',
                     b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
                     b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
@@ -112,8 +112,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          gh release create ipa-crashfix-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 crashfix IPA" --notes "Private test IPA: crash fix (60fps cuts baked, no runtime TEXT write), unified deep log one file, DS touch controls, black-scene fixes, English. No romfs inside." 2>/dev/null || true
-          gh release upload ipa-crashfix-v1 "$RUNNER_TEMP/out/hard-core-2-crashfix.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          gh release create ipa-viewblack-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 view/black IPA" --notes "Private test IPA: positional drag camera (velocity lag undone), main0_p primitive_id retry undone (black worse Video_91), camera latency + black pass logs, unified log, controls, English, baked 60fps cuts. No romfs inside." 2>/dev/null || true
+          gh release upload ipa-viewblack-v1 "$RUNNER_TEMP/out/hard-core-2-viewblack.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
           ls -la "$RUNNER_TEMP/out"
       - name: upload logs (public artifact, logs only)
         if: always()

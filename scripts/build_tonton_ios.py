@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 11
+OVERLAY_VERSION = 12
 
 
 def say(message):
@@ -274,30 +274,24 @@ def classic_engine(cache):
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {',
                     'static int g_pso_quiet;   // bake canonical phase: failures counted + first 8 logged there, not one RED line each\n'
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {')
+            # UNDO 2026-12-27 (Video_91, black worse): the main0_p
+            # primitive_id:=0 retry is removed exactly. Repo docs
+            # (docs/reference/rendering.md, primitive_id entry) prove
+            # this game writes the AO image layer from primitive ID
+            # across four triangles, so :=0 emptied layers 1-3 and
+            # blacked the scene worse than the missing pass (Video_89
+            # under-lit but visible). No retry: pipeline rejected on
+            # A13, pass missing, [ds-black] logs it. Proper fix needs
+            # per-primitive layer emulation, not a constant.
             replace(legacy_renderer,
                     '    if (!ps) MLOG("[RED] Pipeline descriptor rejected',
-                    '    if (!ps && fs && fs->fn_p && d.fragmentFunction != fs->fn_p &&\n'
-                    '        [why containsString:@"primitive_id"]) {\n'
-                    '        // A13 rejects [[primitive_id]] in a fragment function. The\n'
-                    '        // translator also builds main0_p with primitive_id := 0,\n'
-                    '        // exact for a single-primitive (fullscreen) pass; retry\n'
-                    '        // only on this rejection, never as the default entry.\n'
-                    '        d.fragmentFunction = fs->fn_p;\n'
-                    '        NSError *retry = nil;\n'
-                    '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);\n'
-                    '        if (ps) MLOG("[ds-black] primitive_id fallback main0_p built vs=%s fs=%s topology=%u formats=%lu/%lu/%lu",\n'
-                    '                     vs->key, fs->key, k->topology,\n'
-                    '                     (unsigned long)d.colorAttachments[0].pixelFormat,\n'
-                    '                     (unsigned long)d.depthAttachmentPixelFormat,\n'
-                    '                     (unsigned long)d.stencilAttachmentPixelFormat);\n'
-                    '        else if (error) *error = retry ?: *error;\n'
-                    '    }\n'
+                    '    if (!ps && fs && [why containsString:@"primitive_id"]) MLOG("[ds-black] primitive_id pipeline rejected, main0_p retry UNDONE (layer=primitive_id over four triangles; constant 0 emptied AO layers 1-3, Video_91) vs=%s fs=%s topology=%u", vs->key, fs->key, k->topology);\n'
                     '    if (!ps && !g_pso_quiet) MLOG("[RED] Pipeline descriptor rejected')
             replace(legacy_renderer,
                     '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String); hm_put_id(&g_pso_fail, &k, NSNull.null);',
                     '    if (!ps) { MLOG("[RED] Render pipeline failed vs=%s fs=%s pass=%llu formats=%u/%u/%u depth=%d/%d bound-depth=%llu dt=%d dw=%d topology=%u: %s", vs->key, fs ? fs->key : "-", (unsigned long long)g_pass.serial, k.cfmt[0], k.dfmt, k.sfmt, g_pass.hd, g_pass.hs, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), S.ds.dt, S.ds.dw, k.topology, e.localizedDescription.UTF8String);\n'
                     '        dm_ds_black_note("pipeline", e.localizedDescription.UTF8String);\n'
-                    '        MLOG("[ds-black] pass=%llu target=%ux%u fmt=%u topology=%u vs=%s fs=%s exposure=unknown(not host state) cond_skip=%llu cond_draw=%llu", (unsigned long long)g_pass.serial, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, k.cfmt[0], k.topology, vs->key, fs ? fs->key : "-", (unsigned long long)ds_cond_skip, (unsigned long long)ds_cond_draw);\n'
+                    '        MLOG("[ds-black] pass=%llu target=%ux%u fmt=%u topology=%u vs=%s fs=%s exposure=unknown(not host state) cond_skip=%llu cond_draw=%llu cond_unknown=%llu prim_layer_note=AO-image-320x180x4-layer-from-primitive_id", (unsigned long long)g_pass.serial, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.width : 0, R.rt.n && R.rt.color[0] ? R.rt.color[0]->d.height : 0, k.cfmt[0], k.topology, vs->key, fs ? fs->key : "-", (unsigned long long)ds_cond_skip, (unsigned long long)ds_cond_draw, (unsigned long long)ds_cond_unknown);\n'
                     '        hm_put_id(&g_pso_fail, &k, NSNull.null);')
             # Conditional rendering for this title (profile key, see
             # dm/games/README.md render_cond: without it conditional
