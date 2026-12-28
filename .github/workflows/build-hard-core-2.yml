@@ -100,7 +100,7 @@ jobs:
                     b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
                     b'EDIT', b'dm_controls_layout.tsv', b'[ds-tex]', b'dm_tex_cache',
                     b'tpf bake', b'dm_tpf_manifest.tsv', b'DM_DS_TPF_BAKE',
-                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'BC1 alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'uncapped', b'v19 seed staged', b'allgame', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
+                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'no-alpha alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'uncapped', b'v19 seed staged', b'allgame', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
               assert s in data, s
           # English pre-settings: no Chinese UI strings in the executable
