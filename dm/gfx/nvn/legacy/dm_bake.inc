@@ -55,6 +55,17 @@
 // resident in the gate, checkpoint skip-valid, second-launch
 // runtime_new=0 target. Textures/shaders already whole-game files.
 //
+// v20 resume watermark (Hamza pre-log 2026-12-28, census 206,297,
+// checkpoint 11,280 -> 41,862 ok, archive_verified_prev=1): every
+// verified archive flush (exact-batch8, fill-end, gate-end, suspend)
+// appends an archive_verified_watermark line to the checkpoint,
+// fsynced, covering the P: sequence numbers finished at that moment.
+// A kill/background-kill mid-fill therefore resumes trusting exactly
+// the fill covered by a verified flush, instead of only trusting a
+// completed gate's compaction marker. Legacy checkpoints (marker, no
+// watermark, no seq) keep trusting all recorded P: ok, so progress
+// already on the phone is preserved across the install-over.
+//
 // Archive reliability: exact archive-bound builds flush+verify every 8
 // archive adds (saved==added); a suspect is noted ONLY when `added`
 // increments for that row, so a poisoned serialize quarantines at most
@@ -299,6 +310,9 @@ static void dm_bake_exact_note(int ok, NSString *row_hex) {
         pthread_mutex_unlock(&g_bake_exact_mu); }
 }
 static uint64_t g_bake_flush_ms_total;
+static void dm_bake_watermark_write(const char *why, unsigned long long added,
+                                    unsigned long long saved);
+static void dm_bake_checkpoint_sync(const char *why);
 static NSString *dm_bake_sibling_path(NSString *name) {
     const char *save = getenv("DM_SAVE");
     if (!save || !*save) return nil;
@@ -415,6 +429,9 @@ static int dm_bake_archive_flush(const char *why) {
         pthread_mutex_lock(&g_bake_suspect_mu);
         [g_bake_suspects removeAllObjects];
         pthread_mutex_unlock(&g_bake_suspect_mu);
+        // Watermark BEFORE releasing flush lock: checkpoint P: seqs
+        // finished so far are covered by this verified archive save.
+        dm_bake_watermark_write(why, cs.added, cs.saved);
         if (strcmp(why, "batch") || flush_n % 4 == 0)
             MLOG("[bake] archive-verify %s: saved=%llu added=%llu hits=%llu misses=%llu "
                  "write_failed=0 flush_ms=%llu total_flush_ms=%llu",
@@ -548,6 +565,9 @@ static void dm_bake_suspend_flush(void) {
     dm_bake_record_poll(0, 1);
     if (g_rec_write_q) dispatch_sync(g_rec_write_q, ^{});
     int verified = dm_bake_archive_flush("suspend");
+    // Even if that flush poisoned, fsync the checkpoint so finished
+    // ok/fail lines + the last watermark survive a background kill.
+    dm_bake_checkpoint_sync("suspend");
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     MLOG("[bake] suspend flush archive_verified=%d added=%llu saved=%llu write_failed=%d",
          verified, (unsigned long long)cs.added, (unsigned long long)cs.saved,
@@ -721,17 +741,60 @@ static void dm_bake_record_poll(unsigned long long frame, int force) {
 }
 
 typedef struct {
-    NSMutableSet<NSString *> *done_ok, *done_fail;
+    NSMutableSet<NSString *> *done_ok, *done_fail, *done_trusted;
+    NSMutableDictionary<NSString *, NSNumber *> *ok_seq;
     NSFileHandle *file;
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
     _Atomic uint32_t sh_ok, sh_fail, sh_skip, ex_ok, ex_fail;
     _Atomic uint32_t syn_ok, syn_fail, syn_skip, syn_stopped;
-    int archive_verified_prev;
+    int archive_verified_prev, watermark_seen;
+    uint64_t next_seq, covered_seq;
     _Atomic uint32_t fail_logged;
     uint32_t since_sync;
     uint64_t t0;
 } dm_bake_ctx;
+static dm_bake_ctx *g_bake_ctx;
+// Append+fsync the archive-verified watermark covering every P: seq
+// finished so far. Called from dm_bake_archive_flush on verified
+// saves only (batch/fill-end/gate-end/suspend/runtime); no-op before
+// the gate ctx exists (warm flush) or after compaction closed it.
+static void dm_bake_watermark_write(const char *why, unsigned long long added,
+                                    unsigned long long saved) {
+    dm_bake_ctx *c = g_bake_ctx;
+    if (!c || !c->file) return;
+    pthread_mutex_lock(&c->mu);
+    uint64_t covered = c->next_seq ? c->next_seq - 1 : 0;
+    if (covered > c->covered_seq) c->covered_seq = covered;
+    c->watermark_seen = 1;
+    NSString *line = [NSString stringWithFormat:
+        @"# archive_verified_watermark\tcovered_seq=%llu\tadded=%llu\tsaved=%llu\twhy=%s\n",
+        (unsigned long long)c->covered_seq, added, saved, why];
+    @try {
+        [c->file writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [c->file synchronizeFile];
+        c->since_sync = 0;
+    } @catch (NSException *e) {
+        MLOG("[RED] [bake] archive_verified_watermark write failed why=%s: %s",
+             why, e.reason.UTF8String);
+    }
+    pthread_mutex_unlock(&c->mu);
+    if (!strcmp(why, "suspend") || !strcmp(why, "gate-end") ||
+        !strcmp(why, "fill-end") || !strcmp(why, "resume-legacy"))
+        MLOG("[bake] archive_verified_watermark why=%s covered_seq=%llu added=%llu saved=%llu "
+             "(resume trusts P: ok seq<=covered_seq; later seq rebuilds)",
+             why, (unsigned long long)c->covered_seq, added, saved);
+}
+static void dm_bake_checkpoint_sync(const char *why) {
+    dm_bake_ctx *c = g_bake_ctx;
+    if (!c || !c->file) return;
+    pthread_mutex_lock(&c->mu);
+    @try { [c->file synchronizeFile]; c->since_sync = 0; }
+    @catch (NSException *e) {
+        MLOG("[RED] [bake] checkpoint sync failed why=%s: %s", why, e.reason.UTF8String);
+    }
+    pthread_mutex_unlock(&c->mu);
+}
 
 // One finished item: counters, checkpoint append (fsync every 64), the
 // shared prepare counters the progress screen reads, periodic RAM.
@@ -774,11 +837,17 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
     // checkpoint for resumable skip-valid.
     if (result != 2 && !exact_local) {   // S: shaders + P: synthetic checkpoint; X: rebuilt resident every launch
         pthread_mutex_lock(&c->mu);
-        if (result == 0) { [c->done_ok addObject:item]; [c->done_fail removeObject:item]; }
-        else { [c->done_fail addObject:item]; [c->done_ok removeObject:item]; }
+        uint64_t seq = 0;
+        if (result == 0) { [c->done_ok addObject:item]; [c->done_fail removeObject:item];
+            if (synthetic) { seq = c->next_seq++; c->ok_seq[item] = @(seq); } }
+        else { [c->done_fail addObject:item]; [c->done_ok removeObject:item];
+               [c->ok_seq removeObjectForKey:item]; }
         if (c->file) {
             NSString *line = result == 0
-                ? [NSString stringWithFormat:@"ok\t%@\n", item]
+                ? (synthetic
+                    ? [NSString stringWithFormat:@"ok\t%@\tseq=%llu\n", item,
+                       (unsigned long long)seq]
+                    : [NSString stringWithFormat:@"ok\t%@\n", item])
                 : [NSString stringWithFormat:@"fail\t%@\t%@\n", item,
                    [[why ?: @"unknown" componentsSeparatedByCharactersInSet:
                      NSCharacterSet.whitespaceAndNewlineCharacterSet]
@@ -790,7 +859,7 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
         pthread_mutex_unlock(&c->mu);
     }
     if (fin % 512 == 0) {
-        MLOG("[bake] progress %u items (built=%u failed=%u skipped=%u) %.1fs",
+        MLOG("[bake] progress %u items (built=%u failed=%u skipped_valid=%u) %.1fs",
              fin, atomic_load(&c->built), atomic_load(&c->failed),
              atomic_load(&c->skipped), (bp_now() - c->t0) / 1e9);
         dm_bake_ram("during", 0);
@@ -799,6 +868,14 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
 static int dm_bake_checkpointed(dm_bake_ctx *c, NSString *item) {
     pthread_mutex_lock(&c->mu);
     int r = [c->done_ok containsObject:item] ? 1 : [c->done_fail containsObject:item] ? 2 : 0;
+    pthread_mutex_unlock(&c->mu);
+    return r;
+}
+// P: ok is skip-valid only when a verified flush covered its seq
+// (watermark), or a legacy compaction marker covers the whole file.
+static int dm_bake_checkpoint_trusted(dm_bake_ctx *c, NSString *item) {
+    pthread_mutex_lock(&c->mu);
+    int r = [c->done_trusted containsObject:item];
     pthread_mutex_unlock(&c->mu);
     return r;
 }
@@ -812,9 +889,17 @@ static void dm_bake_checkpoint_compact(dm_bake_ctx *c, NSString *identity,
     NSMutableString *out = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
     NSUInteger ok_n = 0, fail_n = 0;
     for (NSString *item in [c->done_ok.allObjects sortedArrayUsingSelector:@selector(compare:)])
-        if ([item hasPrefix:@"S:"] || [item hasPrefix:@"P:"]) { [out appendFormat:@"ok\t%@\n", item]; ok_n++; }
+        if ([item hasPrefix:@"S:"] || [item hasPrefix:@"P:"]) {
+            NSNumber *seq = c->ok_seq[item];
+            if (seq) [out appendFormat:@"ok\t%@\tseq=%llu\n", item, seq.unsignedLongLongValue];
+            else [out appendFormat:@"ok\t%@\n", item];
+            ok_n++; }
     for (NSString *item in [c->done_fail.allObjects sortedArrayUsingSelector:@selector(compare:)])
         if ([item hasPrefix:@"S:"] || [item hasPrefix:@"P:"]) { [out appendFormat:@"fail\t%@\n", item]; fail_n++; }
+    if (c->watermark_seen)
+        [out appendFormat:@"# archive_verified_watermark\tcovered_seq=%llu\tadded=%llu\tsaved=%llu\twhy=compact\n",
+         (unsigned long long)c->covered_seq,
+         (unsigned long long)cs->added, (unsigned long long)cs->saved];
     [out appendFormat:archive_verified
         ? @"# archive_verified\tadded=%llu\tsaved=%llu\n"
         : @"# archive_unverified\tadded=%llu\tsaved=%llu\twrite_failed=%d\n",
@@ -1010,7 +1095,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     NSString *item = dm_bake_row_item(hex);
                     int recorded_item = dm_bake_checkpointed(ctxp, item);
                     if (recorded_item == 2 ||
-                        (recorded_item == 1 && ctxp->archive_verified_prev)) {
+                        (recorded_item == 1 && dm_bake_checkpoint_trusted(ctxp, item))) {
                         dm_bake_finish(ctxp, item, 2, @"checkpoint skip-valid");
                         continue;
                     }
@@ -1129,6 +1214,8 @@ static void dm_bake_run(void) {
 
     dm_bake_ctx *ctxp = calloc(1, sizeof *ctxp);
     ctxp->done_ok = [NSMutableSet set]; ctxp->done_fail = [NSMutableSet set];
+    ctxp->done_trusted = [NSMutableSet set]; ctxp->ok_seq = [NSMutableDictionary dictionary];
+    ctxp->next_seq = 1;
     pthread_mutex_init(&ctxp->mu, NULL); ctxp->t0 = t0;
     NSString *identity = dm_bake_identity_cached_get();
     NSString *path = dm_bake_checkpoint_path();
@@ -1137,22 +1224,51 @@ static void dm_bake_run(void) {
                                                   encoding:NSUTF8StringEncoding error:nil];
         NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
         if (lines.count && [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
+            uint64_t max_seq = 0;
             for (NSString *line in lines) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
                 if (c.count >= 2 && [c[0] isEqualToString:@"ok"] &&
-                    ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
+                    ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"])) {
                     [ctxp->done_ok addObject:c[1]];
+                    uint64_t seq = 0;   // legacy lines: seq 0, covered by any watermark/marker
+                    for (NSString *f in c)
+                        if ([f hasPrefix:@"seq="]) seq = strtoull(f.UTF8String + 4, NULL, 10);
+                    ctxp->ok_seq[c[1]] = @(seq);
+                    if (seq > max_seq) max_seq = seq;
+                }
                 else if (c.count >= 2 && [c[0] isEqualToString:@"fail"] &&
                          ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
                     [ctxp->done_fail addObject:c[1]];
+                else if ([line hasPrefix:@"# archive_verified_watermark"]) {
+                    ctxp->watermark_seen = 1;
+                    for (NSString *f in c)
+                        if ([f hasPrefix:@"covered_seq="]) {
+                            uint64_t cov = strtoull(f.UTF8String + 12, NULL, 10);
+                            if (cov > ctxp->covered_seq) ctxp->covered_seq = cov;
+                        }
+                }
                 else if ([line hasPrefix:@"# archive_verified"])
                     ctxp->archive_verified_prev = 1;
             }
             [ctxp->done_fail minusSet:ctxp->done_ok];
+            ctxp->next_seq = max_seq + 1;
+            // Trust rule: watermark present -> P: seq<=covered_seq only.
+            // No watermark + legacy marker -> all P: ok (progress already
+            // on the phone from a completed gate, preserved install-over).
+            for (NSString *item in ctxp->done_ok)
+                if ([item hasPrefix:@"P:"] &&
+                    (ctxp->watermark_seen
+                        ? ctxp->ok_seq[item].unsignedLongLongValue <= ctxp->covered_seq
+                        : ctxp->archive_verified_prev))
+                    [ctxp->done_trusted addObject:item];
             MLOG("[bake] checkpoint resume: %lu ok + %lu failed items already "
-                 "recorded for this identity (depth_zero=%d archive_verified_prev=%d)",
+                 "recorded for this identity (depth_zero=%d archive_verified_prev=%d "
+                 "watermark_seen=%d covered_seq=%llu trusted_fill=%lu next_seq=%llu)",
                  (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count,
-                 atomic_load(&g_bake_depth_zero), ctxp->archive_verified_prev);
+                 atomic_load(&g_bake_depth_zero), ctxp->archive_verified_prev,
+                 ctxp->watermark_seen, (unsigned long long)ctxp->covered_seq,
+                 (unsigned long)ctxp->done_trusted.count,
+                 (unsigned long long)ctxp->next_seq);
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
             [ctxp->file seekToEndOfFile];
         } else {
@@ -1163,6 +1279,14 @@ static void dm_bake_run(void) {
             [ctxp->file seekToEndOfFile];
         }
         if (!ctxp->file) MLOG("[RED] [bake] checkpoint unavailable at %s: bake runs but cannot resume", path.UTF8String);
+        g_bake_ctx = ctxp;
+        // Legacy progress (marker, no watermark): stamp covered_seq=0
+        // now so a kill in this launch still trusts every legacy P: ok
+        // and only seq>0 finished after a verified flush joins them.
+        if (ctxp->archive_verified_prev && !ctxp->watermark_seen && ctxp->file) {
+            nvn_cache_status wcs; nvn_cache_snapshot(&wcs);
+            dm_bake_watermark_write("resume-legacy", wcs.added, wcs.saved);
+        }
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
     int workers = dm_bake_workers();
