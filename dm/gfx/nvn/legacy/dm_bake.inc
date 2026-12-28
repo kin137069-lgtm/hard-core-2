@@ -55,6 +55,20 @@
 // resident in the gate, checkpoint skip-valid, second-launch
 // runtime_new=0 target. Textures/shaders already whole-game files.
 //
+// v21 crash+RAM (Hamza crash log 2026-12-28 19:36 session, progress
+// 46,080 built=9,175 skipped=36,905, footprint 699MB avail 1,648MB,
+// NOT jetsam): libc++abi std::out_of_range vector inside Metal during
+// synthetic fill pso_build, other fill workers waiting on cache_mu.
+// Speculative crosses can pair alpha-to-coverage/blend/depth state
+// no recorded draw used; such candidates are now validated and
+// rejected as failed_speculative BEFORE Metal, archive-bound fill
+// builds are serialised (no concurrent archive lookup/add/serialize
+// race), resident fill is capped (16,384 + 1,100MB footprint; beyond
+// that archive-only and released, never resident-bleeding into the
+// 2GB budget), footprint guard stops fill at 1,400MB, and archive
+// flush batch is 128 adds (8-add serialize of a 21MB archive cost
+// 11-22s per flush, 1,043s total in the crash session).
+//
 // v20 resume watermark (Hamza pre-log 2026-12-28, census 206,297,
 // checkpoint 11,280 -> 41,862 ok, archive_verified_prev=1): every
 // verified archive flush (exact-batch8, fill-end, gate-end, suspend)
@@ -550,7 +564,7 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
             [NSString stringWithFormat:@"vs=%s fs=%s added=%llu",
              vs->key, fs ? fs->key : "-", (unsigned long long)after.added]);
         static _Atomic uint32_t since_flush;
-        if (atomic_fetch_add(&since_flush, 1) % 8 == 7)
+        if (atomic_fetch_add(&since_flush, 1) % 128 == 127)   // v21: serialize is O(archive size); 8-add flush cost 11-22s each
             dm_bake_archive_flush("exact-batch8");
     }
     return ps;
@@ -1099,7 +1113,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                         dm_bake_finish(ctxp, item, 2, @"checkpoint skip-valid");
                         continue;
                     }
-                    if ((i & 15) == 0 && dm_bake_footprint() > (1750ull << 20)) {
+                    if ((i & 15) == 0 && dm_bake_footprint() > (1400ull << 20)) {   // v21 2GB budget guard
                         atomic_fetch_add(&ctxp->syn_stopped, 1);
                         dm_bake_finish(ctxp, item, 2, @"footprint guard");
                         continue;
@@ -1107,6 +1121,18 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     pso_skey sk;
                     if (pso_skey_parse(hex.UTF8String, &sk)) {
                         dm_bake_finish(ctxp, item, 1, @"synthetic parse"); continue;
+                    }
+                    // v21 validate speculative crosses before Metal:
+                    // alpha-to-coverage needs MSAA, blend bits need a
+                    // colour attachment, topology/samples bounded.
+                    {
+                        int bad = 0;
+                        if (sk.k.a2c && sk.k.samples <= 1) bad = 1;
+                        if (sk.k.topology > 2 || sk.k.samples > 4) bad = 1;
+                        for (int a = 0; a < 8; a++)
+                            if ((sk.k.blend_en >> a & 1) && !sk.k.cfmt[a]) bad = 1;
+                        if (bad) { dm_bake_finish(ctxp, item, 1,
+                            @"synthetic invalid-state rejected pre-Metal"); continue; }
                     }
                     NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
                     NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
@@ -1118,13 +1144,32 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     pso_key k = sk.k;
                     k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL;
                     NSError *e = nil;
+                    // v21 serialise synthetic builds: crash was inside
+                    // Metal/archive with 3 workers queued on cache_mu.
+                    static pthread_mutex_t syn_mu = PTHREAD_MUTEX_INITIALIZER;
+                    pthread_mutex_lock(&syn_mu);
                     id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs, nil, 0,
                         vs->specialized || fs->specialized, &e, hex);
+                    pthread_mutex_unlock(&syn_mu);
                     if (ps) {
-                        WarmItem *wi = [WarmItem new];
-                        wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
-                        wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
-                        warm_enqueue(wi);
+                        // v21 RAM cap: resident fill bounded; beyond
+                        // cap the archive (disk) serves it, object
+                        // released here, no resident bleed.
+                        static _Atomic uint32_t syn_resident;
+                        if (atomic_load(&syn_resident) < 16384 &&
+                            dm_bake_footprint() < (1100ull << 20)) {
+                            atomic_fetch_add(&syn_resident, 1);
+                            WarmItem *wi = [WarmItem new];
+                            wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
+                            wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
+                            warm_enqueue(wi);
+                        } else {
+                            static _Atomic uint32_t syn_released;
+                            if (atomic_fetch_add(&syn_released, 1) % 4096 == 0)
+                                MLOG("[bake] fill RAM cap: archive-only released=%u resident_cap=16384 footprint=%lluMB (disk archive serves, no resident bleed)",
+                                     atomic_load(&syn_released),
+                                     (unsigned long long)(dm_bake_footprint() >> 20));
+                        }
                         dm_bake_finish(ctxp, item, 0, nil);
                     } else dm_bake_finish(ctxp, item, 1,
                              e.localizedDescription ?: @"synthetic descriptor rejected");
