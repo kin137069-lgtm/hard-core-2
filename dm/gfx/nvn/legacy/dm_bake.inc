@@ -326,11 +326,10 @@ static void dm_bake_quarantine_load(NSString *identity) {
              DMSH_CHAIN, identity.UTF8String);
         return;
     }
-    NSArray<NSString *> *lines = [old componentsSeparatedByString:@"
-"];
-    NSString *chain_hdr = [NSString stringWithFormat:@"# chain	%s", DMSH_CHAIN];
+    NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
+    NSString *chain_hdr = [NSString stringWithFormat:@"# chain\t%s", DMSH_CHAIN];
     int chain_ok = lines.count && [lines[0] isEqualToString:chain_hdr];
-    int legacy = lines.count && [lines[0] hasPrefix:@"# identity	"];
+    int legacy = lines.count && [lines[0] hasPrefix:@"# identity\t"];
     if (!chain_ok && !legacy) {
         MLOG("[bake] quarantine identity=chain:%s header=%s rows=0 size=%lu ignored=unknown-header",
              DMSH_CHAIN, lines.count ? lines[0].UTF8String : "-",
