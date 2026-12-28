@@ -282,6 +282,22 @@ static pthread_mutex_t g_bake_suspect_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSString *> *g_bake_suspects;
 static NSMutableSet<NSString *> *g_bake_quarantine;
 static _Atomic uint32_t g_bake_flush_n, g_bake_exact_archive, g_bake_exact_direct, g_bake_exact_quar;
+static _Atomic uint32_t g_bake_exact_ok, g_bake_exact_fail, g_bake_synth_phase;
+static NSMutableArray<NSString *> *g_bake_exact_failed_rows;
+static pthread_mutex_t g_bake_exact_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_bake_census_complete;
+static uint64_t g_bake_fill_ms, g_bake_recorded_unique;
+int dm_bake_census_complete(void) { return !atomic_load(&g_bake_armed) || atomic_load(&g_bake_census_complete); }
+static void dm_bake_exact_note(int ok, NSString *row_hex) {
+    if (atomic_load(&g_bake_synth_phase)) return;
+    if (ok) { atomic_fetch_add(&g_bake_exact_ok, 1); return; }
+    atomic_fetch_add(&g_bake_exact_fail, 1);
+    if (row_hex) { pthread_mutex_lock(&g_bake_exact_mu);
+        if (!g_bake_exact_failed_rows) g_bake_exact_failed_rows = [NSMutableArray array];
+        if (![g_bake_exact_failed_rows containsObject:row_hex])
+            [g_bake_exact_failed_rows addObject:row_hex];
+        pthread_mutex_unlock(&g_bake_exact_mu); }
+}
 static uint64_t g_bake_flush_ms_total;
 static NSString *dm_bake_sibling_path(NSString *name) {
     const char *save = getenv("DM_SAVE");
@@ -503,11 +519,13 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
                      vs->key, fs ? fs->key : "-", k->topology); }
         NSError *e = nil;
         id<MTLRenderPipelineState> ps = dm_bake_direct_build(k, vs, fs, fsfn, merged, &e);
+        dm_bake_exact_note(ps != nil, row_hex);
         if (error) *error = ps ? nil : e;
         return ps;
     }
     nvn_cache_status before; nvn_cache_snapshot(&before);
     id<MTLRenderPipelineState> ps = pso_build(k, vs, fs, fsfn, merged, specialized, error);
+    dm_bake_exact_note(ps != nil, row_hex);
     if (!ps) return nil;
     atomic_fetch_add(&g_bake_exact_archive, 1);
     nvn_cache_status after; nvn_cache_snapshot(&after);
@@ -722,6 +740,22 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
     // result: 0 built, 1 failed, 2 skipped (checkpoint-verified)
     int exact_local = [item hasPrefix:@"X:"];
     int synthetic = [item hasPrefix:@"P:"];
+    if (result == 3) {   // hard-gate retry attempt: checkpoint the failure, count nothing yet
+        if (!exact_local) {
+            pthread_mutex_lock(&c->mu);
+            [c->done_fail addObject:item]; [c->done_ok removeObject:item];
+            if (c->file) {
+                NSString *line = [NSString stringWithFormat:@"fail\t%@\t%@\n", item,
+                    [[why ?: @"unknown" componentsSeparatedByCharactersInSet:
+                      NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                     componentsJoinedByString:@" "]];
+                @try { [c->file writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
+                @catch (NSException *e) {}
+            }
+            pthread_mutex_unlock(&c->mu);
+        }
+        return;
+    }
     if (result == 0) { atomic_fetch_add(&c->built, 1);
         atomic_fetch_add(synthetic ? &c->syn_ok : exact_local ? &c->ex_ok : &c->sh_ok, 1); }
     else if (result == 1) { atomic_fetch_add(&c->failed, 1);
@@ -844,8 +878,11 @@ static NSString *dm_bake_row_item(NSString *hex) {
 }
 static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recorded,
                                    int workers) {
+    uint64_t fill_t0 = bp_now();
+    atomic_store(&g_bake_synth_phase, 1);
     const char *fe = getenv("DM_BAKE_FILL");
-    if (fe && !strcmp(fe, "0")) { MLOG("[bake] pipeline fill DM_BAKE_FILL=0 off"); return; }
+    if (fe && !strcmp(fe, "0")) { MLOG("[bake] pipeline fill DM_BAKE_FILL=0 off");
+        atomic_store(&g_bake_synth_phase, 0); return; }
     const char *ce = getenv("DM_BAKE_FILL_CAP");
     NSUInteger cap = ce ? (NSUInteger)atoi(ce) : 8192;
     if (cap > 8192) cap = 8192;
@@ -937,6 +974,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
             }
         }
     }
+    g_bake_recorded_unique = recorded_unique;
     MLOG("[bake] pipeline fill enumeration: recorded_unique_normed=%lu plain_bases=%lu "
          "templates cfmt_sets=%lu depth_pairs=%lu blend_templates=%lu topologies=%lu "
          "synthetic_candidates=%lu cap=%lu (recorded pairs x observed state, "
@@ -945,7 +983,8 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
          (unsigned long)cfmts.count, (unsigned long)depths.count,
          (unsigned long)blends.count, (unsigned long)topologies.count,
          (unsigned long)cand.count, (unsigned long)cap);
-    if (!cand.count) return;
+    if (!cand.count) { g_bake_fill_ms = (bp_now() - fill_t0) / 1000000ull;
+        atomic_store(&g_bake_synth_phase, 0); return; }
     atomic_fetch_add(&g_prepare_total, (uint32_t)cand.count);
     g_pso_quiet = 1;
     NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
@@ -1010,19 +1049,39 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
          atomic_load(&ctxp->syn_stopped),
          (unsigned long long)(dm_bake_footprint() >> 20));
     dm_bake_archive_flush("fill-end");
+    g_bake_fill_ms = (bp_now() - fill_t0) / 1000000ull;
+    atomic_store(&g_bake_synth_phase, 0);
 }
 
 static void dm_bake_run(void) {
     if (!atomic_load(&g_bake_armed)) {
-        MLOG("[bake] DM_BAKE=0: whole-set bake disabled, old warm/on-demand path "
-             "(exact-pipeline recording still on unless DM_BAKE_RECORD=0)");
+        MLOG("[ds-census] DM_BAKE=0 explicit dev toggle: hard gate bypassed, "
+             "old warm/on-demand path (exact recording still on unless DM_BAKE_RECORD=0)");
         atomic_store(&g_bake_gate_done, 1);
         return;
     }
     uint64_t t0 = bp_now();
     dm_bake_ram("before", 0);
     dm_ds_tex_bake_census();   // [ds-tex] cache coverage before the bake
-    dm_ds_tpf_bake();          // [ds-tex] whole-game TPF texture phase (v16)
+    // HARD GATE (bazomba-style): guest never enters until census is
+    // 100% complete. Textures first: retry in-gate until the whole
+    // TPF set is built/skip-valid; kill/background resumes from
+    // cache files + manifest, incomplete is never skipped.
+    for (int attempt = 1; ; attempt++) {
+        dm_ds_tpf_bake();
+        if (atomic_load(&g_tpf.gate_complete)) break;
+        MLOG("[RED] [ds-census] gate HOLD textures incomplete attempt=%d "
+             "unique=%llu built=%llu skipped_valid=%llu failed=%llu ms=%llu: "
+             "guest held, retrying in gate (reason in [ds-tex] lines above; "
+             "DM_BAKE=0 is the only dev bypass)",
+             attempt, (unsigned long long)atomic_load(&g_tpf.gate_unique),
+             (unsigned long long)atomic_load(&g_tpf.gate_built),
+             (unsigned long long)atomic_load(&g_tpf.gate_skipped),
+             (unsigned long long)atomic_load(&g_tpf.gate_failed),
+             (unsigned long long)atomic_load(&g_tpf.gate_ms));
+        prepare_foreground_wait();
+        sleep(5);
+    }
     dm_bake_ram("after-textures", 0);
     NSArray<NSString *> *keys = [g_shmap.allKeys sortedArrayUsingSelector:@selector(compare:)];
     // Recorded exact stage-less/TF rows (direct+resident below).
@@ -1099,43 +1158,63 @@ static void dm_bake_run(void) {
     } else MLOG("[RED] [bake] no DM_SAVE: checkpoint unavailable, bake runs but cannot resume");
 
     int workers = dm_bake_workers();
-    // Phase 1: every shader function (entry_z for vertex, depth-zero
-    // applied in arm). Released after validation; exact pipelines below
-    // and runtime loads keep what draws actually use.
+    uint64_t shaders_t0 = bp_now();
+    // Phase 1: every shader function (entry_z, depth-zero in arm).
+    // HARD GATE: checkpoint-ok skips valid; recorded failures RETRY
+    // in-gate until loaded; guest held while any shader is missing.
     {
-        __block _Atomic NSUInteger next = 0;
-        dispatch_group_t g = dispatch_group_create();
-        for (int w = 0; w < workers; w++)
-            dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                for (;;) {
-                    NSUInteger i = atomic_fetch_add(&next, 1);
-                    if (i >= keys.count) break;
-                    prepare_foreground_wait();
-                    @autoreleasepool {
-                        NSString *key = keys[i];
-                        NSString *item = [@"S:" stringByAppendingString:key];
-                        int recorded = dm_bake_checkpointed(ctxp, item);
-                        if (recorded) { dm_bake_finish(ctxp, item, recorded == 1 ? 2 : 1, @"recorded"); continue; }
-                        int stage = stage_of(g_shmap[key]);
-                        NvShader *sh = stage >= 0
-                            ? shader_load([key stringByAppendingString:@"_b"], stage) : nil;
-                        if (!sh || !sh->fn) {
-                            dm_bake_finish(ctxp, item, 1,
-                                [NSString stringWithFormat:@"shader_load stage=%d", stage]);
-                            continue;
+        NSArray<NSString *> *todo = keys;
+        for (int attempt = 1; ; attempt++) {
+            NSMutableArray<NSString *> *failed_keys = [NSMutableArray array];
+            pthread_mutex_t fail_mu = PTHREAD_MUTEX_INITIALIZER;
+            __block _Atomic NSUInteger next = 0;
+            dispatch_group_t g = dispatch_group_create();
+            for (int w = 0; w < workers; w++)
+                dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    for (;;) {
+                        NSUInteger i = atomic_fetch_add(&next, 1);
+                        if (i >= todo.count) break;
+                        prepare_foreground_wait();
+                        @autoreleasepool {
+                            NSString *key = todo[i];
+                            NSString *item = [@"S:" stringByAppendingString:key];
+                            if (dm_bake_checkpointed(ctxp, item) == 1) {
+                                dm_bake_finish(ctxp, item, 2, @"checkpoint skip-valid"); continue;
+                            }
+                            int stage = stage_of(g_shmap[key]);
+                            NvShader *sh = stage >= 0
+                                ? shader_load([key stringByAppendingString:@"_b"], stage) : nil;
+                            if (!sh || !sh->fn) {
+                                dm_bake_finish(ctxp, item, 3,
+                                    [NSString stringWithFormat:@"shader_load stage=%d", stage]);
+                                pthread_mutex_lock(&fail_mu);
+                                [failed_keys addObject:key];
+                                pthread_mutex_unlock(&fail_mu);
+                                continue;
+                            }
+                            dm_bake_finish(ctxp, item, 0, nil);
                         }
-                        dm_bake_finish(ctxp, item, 0, nil);
                     }
-                }
-            });
-        dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+                });
+            dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+            if (!failed_keys.count) break;
+            MLOG("[RED] [ds-census] gate HOLD shaders incomplete attempt=%d "
+                 "total=%lu built=%u skipped_valid=%u failed=%lu ms=%llu: guest held, retrying failed only",
+                 attempt, (unsigned long)keys.count, atomic_load(&ctxp->sh_ok),
+                 atomic_load(&ctxp->sh_skip), (unsigned long)failed_keys.count,
+                 (unsigned long long)((bp_now() - shaders_t0) / 1000000ull));
+            todo = failed_keys;
+            prepare_foreground_wait();
+            sleep(2);
+        }
     }
+    uint64_t shaders_ms = (bp_now() - shaders_t0) / 1000000ull;
     uint32_t census = atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip);
     MLOG("[bake] all-shaders census %u/%lu (loaded=%u checkpoint-skipped-valid=%u "
          "failed=%u depth_zero=%d) %.1fs",
          census, (unsigned long)keys.count, atomic_load(&ctxp->sh_ok),
          atomic_load(&ctxp->sh_skip), atomic_load(&ctxp->sh_fail),
-         atomic_load(&g_bake_depth_zero), (bp_now() - t0) / 1e9);
+         atomic_load(&g_bake_depth_zero), shaders_ms / 1000.0);
     dm_bake_ram("after-shaders", 0);
 
     // Phase 2: recorded exact stage-less/TF pipelines, direct (never
@@ -1157,7 +1236,8 @@ static void dm_bake_run(void) {
                         pso_skey sk;
                         NSString *item = [NSString stringWithFormat:@"X:%lu", (unsigned long)i];
                         if (c.count < 2 || pso_skey_parse(c[1].UTF8String, &sk) || sk.merged) {
-                            dm_bake_finish(ctxp, item, 1, @"exact-local row parse");
+                            dm_bake_exact_note(0, c.count >= 2 ? c[1] : nil);
+                            dm_bake_finish(ctxp, item, 3, @"exact-local row parse");
                             continue;
                         }
                         NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
@@ -1169,7 +1249,8 @@ static void dm_bake_run(void) {
                         NvShader *fs = fkey.length ? warm_shader(dict, fkey, sk.fs_stage) : nil;
                         pthread_mutex_unlock(&dict_mu);
                         if (!vs || (fkey.length && !fs)) {
-                            dm_bake_finish(ctxp, item, 1, @"exact-local shader load");
+                            dm_bake_exact_note(0, c[1]);
+                            dm_bake_finish(ctxp, item, 3, @"exact-local shader load");
                             continue;
                         }
                         pso_key k = sk.k;
@@ -1184,7 +1265,7 @@ static void dm_bake_run(void) {
                             wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
                             warm_enqueue(wi);
                             dm_bake_finish(ctxp, item, 0, nil);
-                        } else dm_bake_finish(ctxp, item, 1,
+                        } else dm_bake_finish(ctxp, item, 3,
                                  e.localizedDescription ?: @"exact-local descriptor rejected");
                     }
                 }
@@ -1207,6 +1288,8 @@ static void dm_bake_run(void) {
     // are this device's recorded rows. Shader variants persist as
     // metallib files already (entry_u/entry_d/entry_p in the same
     // libraries); census them by name so the log proves it.
+    NSUInteger var_eu = 0, var_ed = 0, var_ep = 0, var_libs = 0, var_jsons = 0;
+    uint64_t files_t0 = bp_now();
     {
         NSUInteger eu = 0, ed = 0, ep = 0, libs = 0, jsons = 0;
         for (NSString *name in [NSFileManager.defaultManager
@@ -1226,7 +1309,9 @@ static void dm_bake_run(void) {
              "shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu dir=%s",
              (unsigned long)libs, (unsigned long)jsons, (unsigned long)eu,
              (unsigned long)ed, (unsigned long)ep, g_msl_dir.UTF8String);
+        var_eu = eu; var_ed = ed; var_ep = ep; var_libs = libs; var_jsons = jsons;
     }
+    uint64_t files_ms = (bp_now() - files_t0) / 1000000ull;
     {
         NSMutableArray<NSString *> *recorded = [NSMutableArray arrayWithArray:exact_local];
         for (NSString *path in @[pso_user_path() ?: @"", seed_path]) {
@@ -1245,11 +1330,138 @@ static void dm_bake_run(void) {
              (unsigned long)seed_rows, (unsigned long)exact_local.count);
         dm_bake_synthetic_fill(ctxp, recorded, workers);
     }
+    // HARD GATE exact pipelines: every recorded unique row must build
+    // resident (archive or direct; archive poison never fakes or
+    // blocks completion). Retry failed rows in-gate until ok.
+    for (int attempt = 1; atomic_load(&g_bake_exact_fail) > 0; attempt++) {
+        pthread_mutex_lock(&g_bake_exact_mu);
+        NSArray<NSString *> *failed_rows = g_bake_exact_failed_rows
+            ? [g_bake_exact_failed_rows copy] : @[];
+        [g_bake_exact_failed_rows removeAllObjects];
+        pthread_mutex_unlock(&g_bake_exact_mu);
+        atomic_store(&g_bake_exact_fail, 0);
+        MLOG("[RED] [ds-census] gate HOLD exact pipelines incomplete attempt=%d "
+             "total_unique=%llu built_ok=%u failed=%lu: guest held, retrying failed rows direct+resident",
+             attempt, (unsigned long long)g_bake_recorded_unique,
+             atomic_load(&g_bake_exact_ok), (unsigned long)failed_rows.count);
+        NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
+        for (NSString *hex in failed_rows) {
+            @autoreleasepool {
+                pso_skey sk;
+                if (pso_skey_parse(hex.UTF8String, &sk)) { dm_bake_exact_note(0, hex); continue; }
+                NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
+                NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
+                NvShader *vs = vkey.length ? warm_shader(dict, vkey, sk.vs_stage) : nil;
+                NvShader *fs = fkey.length ? warm_shader(dict, fkey, sk.fs_stage) : nil;
+                if (!vs || (fkey.length && !fs)) { dm_bake_exact_note(0, hex); continue; }
+                pso_key k = sk.k;
+                k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL;
+                NSError *e = nil;
+                id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs, nil,
+                    sk.merged, vs->specialized || (fs && fs->specialized), &e, hex);
+                if (ps) {
+                    WarmItem *wi = [WarmItem new];
+                    wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
+                    wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
+                    warm_enqueue(wi);
+                } else MLOG("[RED] [ds-census] exact retry failed vs=%s fs=%s: %s",
+                            vs->key, fs ? fs->key : "-",
+                            e.localizedDescription.UTF8String ?: "unknown");
+            }
+        }
+        if (atomic_load(&g_bake_exact_fail) > 0) { prepare_foreground_wait(); sleep(2); }
+    }
     int archive_verified = dm_bake_archive_flush("gate-end");
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     dm_bake_checkpoint_compact(ctxp, identity, archive_verified, &cs);
     atomic_store(&g_bake_gate_done, 1);   // warm drain may now claim resident
     dm_bake_warm_drain();
+    // [ds-census] per-class exact counts/time + hard-gate verdict.
+    // Why this gate is seconds on later launches and bazomba's is
+    // long: shaders ship as prebuilt metallibs in the IPA (loaded,
+    // not translated D3D9->MSL + compiled on device); textures
+    // transcode once (10992, ~82.5s first launch) then manifest/
+    // cache skip-valid; pipelines are exact+fill compiles or archive
+    // hits. No fake long build: every class below really built or
+    // verified skip-valid this launch.
+    {
+        nvn_cache_status acs; nvn_cache_snapshot(&acs);
+        uint64_t gate_ms = (bp_now() - t0) / 1000000ull;
+        uint32_t sh_total = (uint32_t)keys.count;
+        uint32_t sh_done = atomic_load(&ctxp->sh_ok) + atomic_load(&ctxp->sh_skip);
+        int complete = atomic_load(&g_tpf.gate_complete) &&
+            sh_done >= sh_total && atomic_load(&g_bake_exact_fail) == 0;
+        MLOG("[ds-census] class=textures total=%llu built=%llu skipped_valid=%llu failed=%llu ms=%llu (first launch transcode ~82.5s for 10992; later manifest/cache skip)",
+             (unsigned long long)atomic_load(&g_tpf.gate_unique),
+             (unsigned long long)atomic_load(&g_tpf.gate_built),
+             (unsigned long long)atomic_load(&g_tpf.gate_skipped),
+             (unsigned long long)atomic_load(&g_tpf.gate_failed),
+             (unsigned long long)atomic_load(&g_tpf.gate_ms));
+        MLOG("[ds-census] class=shaders total=%u built_loaded=%u skipped_valid=%u failed=0 ms=%llu (prebuilt metallibs in IPA loaded in gate; no on-device D3D9->MSL translation/compile like bazomba)",
+             sh_total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_skip),
+             (unsigned long long)shaders_ms);
+        MLOG("[ds-census] class=files total=%lu built=0 skipped_valid=%lu failed=0 ms=%llu metallibs=%lu shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu (variant entries persist inside metallib files)",
+             (unsigned long)var_jsons, (unsigned long)var_jsons,
+             (unsigned long long)files_ms, (unsigned long)var_libs,
+             (unsigned long)var_jsons, (unsigned long)var_eu,
+             (unsigned long)var_ed, (unsigned long)var_ep);
+        MLOG("[ds-census] class=exact_pipelines total_unique=%llu built_resident_ok=%u skipped_valid=0 failed=%u ms=%llu archive=%u direct=%u quarantined=%u resident_claimed=%u g_pso=%u",
+             (unsigned long long)g_bake_recorded_unique,
+             atomic_load(&g_bake_exact_ok), atomic_load(&g_bake_exact_fail),
+             (unsigned long long)((bp_now() - g_warm_t0) / 1000000ull),
+             atomic_load(&g_bake_exact_archive), atomic_load(&g_bake_exact_direct),
+             atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident), g_pso.n);
+        MLOG("[ds-census] class=canonical_pipelines total=0 built=0 skipped=0 failed=0 ms=0 (dropped: 0/236 matched exact draws, archive poison; exact+fill replace it)");
+        MLOG("[ds-census] class=fill_pipelines total=%u built_resident=%u skipped_valid=%u failed_speculative_invalid=%u footprint_stopped=%u ms=%llu (recorded pairs x observed templates cap 8192; speculative invalid combos are attempted+counted, not required census)",
+             atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
+                 atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped),
+             atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_skip),
+             atomic_load(&ctxp->syn_fail), atomic_load(&ctxp->syn_stopped),
+             (unsigned long long)g_bake_fill_ms);
+        MLOG("[ds-census] class=archive total=%llu built_added=%llu saved=%llu skipped_bypassed=%llu failed_write=%d loaded=%d hits=%llu misses=%llu ms=%llu (second layer only: archive failure never fakes complete and never blocks resident-direct completion)",
+             (unsigned long long)acs.added, (unsigned long long)acs.added,
+             (unsigned long long)acs.saved, (unsigned long long)acs.bypassed,
+             acs.write_failed, acs.loaded, (unsigned long long)acs.hits,
+             (unsigned long long)acs.misses,
+             (unsigned long long)g_bake_flush_ms_total);
+        MLOG("[ds-census] gate total_ms=%llu complete=%d required=textures+shaders+exact_pipelines "
+             "second_launch_verify=skip-valid census above (textures manifest, shaders checkpoint, fill checkpoint/archive)",
+             (unsigned long long)gate_ms, complete);
+        atomic_store(&g_bake_census_complete, complete);
+        NSString *marker = dm_bake_sibling_path(@"dm_bake_complete.tsv");
+        if (complete && marker) {
+            NSString *body = [NSString stringWithFormat:
+                @"# dm_bake complete identity=%@ chain=%s\n"
+                @"textures\t%llu\t%llu\t%llu\t0\t%llu\n"
+                @"shaders\t%u\t%u\t%u\t0\t%llu\n"
+                @"exact_pipelines\t%llu\t%u\t0\t0\t%llu\n"
+                @"fill_pipelines\t%u\t%u\t%u\t%u\t%llu\n"
+                @"gate_ms\t%llu\n",
+                identity, DMSH_CHAIN,
+                (unsigned long long)atomic_load(&g_tpf.gate_unique),
+                (unsigned long long)atomic_load(&g_tpf.gate_built),
+                (unsigned long long)atomic_load(&g_tpf.gate_skipped),
+                (unsigned long long)atomic_load(&g_tpf.gate_ms),
+                sh_total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_skip),
+                (unsigned long long)shaders_ms,
+                (unsigned long long)g_bake_recorded_unique,
+                atomic_load(&g_bake_exact_ok),
+                (unsigned long long)((bp_now() - g_warm_t0) / 1000000ull),
+                atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
+                    atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped),
+                atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_skip),
+                atomic_load(&ctxp->syn_fail), (unsigned long long)g_bake_fill_ms,
+                (unsigned long long)gate_ms];
+            NSString *tmp = [marker stringByAppendingString:@".tmp"];
+            if ([body writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil] &&
+                rename(tmp.fileSystemRepresentation, marker.fileSystemRepresentation) == 0)
+                MLOG("[ds-census] done marker written %s (only on 100%% required census)", marker.UTF8String);
+            else MLOG("[RED] [ds-census] done marker write failed %s", marker.UTF8String);
+        } else if (marker) {
+            unlink(marker.fileSystemRepresentation);
+            MLOG("[RED] [ds-census] gate NOT complete: done marker removed, guest must stay held");
+        }
+    }
     MLOG("[bake] done total=%u gate_total=%u shaders ok=%u failed=%u skipped=%u "
          "census=%u/%lu exact-local ok=%u failed=%u recorded-user=%lu seed=%lu "
          "exact archive=%u direct=%u quarantined=%u exact_resident=%u g_pso=%u "

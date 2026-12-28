@@ -60,6 +60,7 @@ typedef struct {
     _Atomic uint64_t unique, dup, skipped_valid, transcoded, failed;
     _Atomic uint64_t payload_bytes, stored_bytes, raw_bytes;
     double t_scan_ms, t_total_ms;
+    _Atomic int gate_complete; _Atomic uint64_t gate_ms, gate_unique, gate_built, gate_skipped, gate_failed;
 } ds_tpf_census;
 static ds_tpf_census g_tpf;
 
@@ -530,6 +531,12 @@ static void dm_ds_tpf_bake(void) {
              (unsigned long long)atomic_load(&g_ds_cache_files),
              atomic_load(&g_ds_cache_bytes) / 1073741824.0,
              ds_tex_now_ms() - t0);
+        atomic_store(&g_tpf.gate_complete, 1);
+        atomic_store(&g_tpf.gate_unique, man_unique);
+        atomic_store(&g_tpf.gate_built, 0);
+        atomic_store(&g_tpf.gate_skipped, man_unique);
+        atomic_store(&g_tpf.gate_failed, 0);
+        atomic_store(&g_tpf.gate_ms, (uint64_t)(ds_tex_now_ms() - t0));
         romfs_image_close(img);
         return;
     }
@@ -558,6 +565,11 @@ static void dm_ds_tpf_bake(void) {
          cached / 1073741824.0, free_bytes / 1073741824.0,
          DS_TPF_EST_UNIQUE, DS_TPF_EST_PAYLOAD / 1073741824.0);
     atomic_fetch_add(&g_prepare_total, DS_TPF_EST_UNIQUE);
+    // Hard-gate retry: census counters are per attempt, never cumulative
+    // (a first-attempt failure must not poison a successful retry).
+    atomic_store(&g_tpf.unique, 0); atomic_store(&g_tpf.dup, 0);
+    atomic_store(&g_tpf.skipped_valid, 0); atomic_store(&g_tpf.transcoded, 0);
+    atomic_store(&g_tpf.failed, 0); atomic_store(&g_tpf.gate_complete, 0);
     memset(g_tpf_seen, 0, sizeof g_tpf_seen);
     pthread_t workers[2];
     int started = 0;
@@ -586,6 +598,13 @@ static void dm_ds_tpf_bake(void) {
     g_tpf.t_total_ms = ds_tex_now_ms() - t0;
     if (!atomic_load(&g_tpf.failed) && atomic_load(&g_tpf.unique))
         ds_tpf_manifest_write(romfs_size, index_hash);
+    atomic_store(&g_tpf.gate_complete,
+        !atomic_load(&g_tpf.failed) && atomic_load(&g_tpf.unique) > 0);
+    atomic_store(&g_tpf.gate_unique, atomic_load(&g_tpf.unique));
+    atomic_store(&g_tpf.gate_built, atomic_load(&g_tpf.transcoded));
+    atomic_store(&g_tpf.gate_skipped, atomic_load(&g_tpf.skipped_valid));
+    atomic_store(&g_tpf.gate_failed, atomic_load(&g_tpf.failed));
+    atomic_store(&g_tpf.gate_ms, (uint64_t)g_tpf.t_total_ms);
     ds_tex_cache_scan_evict();
     MLOG("[ds-tex] tpf bake done top=%llu dcx=%llu raw=%llu dcx_fail=%llu "
          "bnd3=%llu members=%llu bdf3=%llu bdf3_dcx=%llu bhf3=%llu "

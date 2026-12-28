@@ -154,6 +154,7 @@ def classic_engine(cache):
             replace(legacy_renderer, '#include "nvn_prepare.h"\n',
                     '#include "nvn_prepare.h"\n'
                     'int dm_bake_enabled(void);\n'
+                    'int dm_bake_census_complete(void);\n'
                     'static void dm_bake_arm(void);\n'
                     'static void dm_bake_run(void);\n'
                     'static void dm_bake_warm_drain(void);\n'
@@ -185,6 +186,13 @@ def classic_engine(cache):
                     '        NSError *e = nil; id ps = pso_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e);',
                     '        NSError *e = nil; id ps = dm_bake_exact_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e, c[1]);')
             # Suspend/drain: persist exact recording + archive flush.
+            # Hard gate state: census complete is READY despite
+            # skipped-valid/archive write_failed; incomplete PARTIAL
+            # and front gate holds guest (state==4 only).
+            replace(legacy_renderer,
+                    '            atomic_store(&g_prepare_state, atomic_load(&g_prepare_failed) || atomic_load(&g_prepare_skipped) || cs.write_failed ? NVN_PREP_PARTIAL : NVN_PREP_READY);',
+                    '            atomic_store(&g_prepare_state, dm_bake_census_complete() ? NVN_PREP_READY : NVN_PREP_PARTIAL);\n'
+                    '            MLOG("[ds-census] prepare state=%s census_complete=%d failed=%u skipped=%u write_failed=%d guest=%s", dm_bake_census_complete() ? "READY" : "PARTIAL-HOLD", dm_bake_census_complete(), atomic_load(&g_prepare_failed), atomic_load(&g_prepare_skipped), cs.write_failed, dm_bake_census_complete() ? "released" : "held-in-gate");')
             # ---- overlay v17: resident-key ROOT fix + archive variant
             # exclusion + BC1 alpha-one + recorded dedupe ----
             # ROOT (tpf-test: exact claimed 1065 resident 520 yet
@@ -278,7 +286,7 @@ def classic_engine(cache):
                     '    __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {\n'
                     '        uint32_t total = 0, done = 0, failed = 0, skipped = 0;\n'
                     '        int state = dm_bake_gate_poll(&total, &done, &failed, &skipped);\n'
-                    '        if (state >= 4) {   // NVN_PREP_READY / PARTIAL / FAILED\n'
+                    '        if (state == 4) {   // NVN_PREP_READY only: hard gate, PARTIAL/FAILED hold guest\n'
                     '            [t invalidate]; timer = nil;\n'
                     '            front_progress(NULL, (long)done, (long)total);\n'
                     '            NSLog(@"[bake] gate open state=%d total=%u done=%u failed=%u skipped=%u", state, total, done, failed, skipped);\n'
