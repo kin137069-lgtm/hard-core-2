@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 16
+OVERLAY_VERSION = 17
 
 
 def say(message):
@@ -185,6 +185,78 @@ def classic_engine(cache):
                     '        NSError *e = nil; id ps = pso_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e);',
                     '        NSError *e = nil; id ps = dm_bake_exact_build(&k, vs, fs, fsfn, sk.merged, sk.fz || vs->specialized || (fs && fs->specialized), &e, c[1]);')
             # Suspend/drain: persist exact recording + archive flush.
+            # ---- overlay v17: resident-key ROOT fix + archive variant
+            # exclusion + BC1 alpha-one + recorded dedupe ----
+            # ROOT (tpf-test: exact claimed 1065 resident 520 yet
+            # runtime_new=932): pinned pso_key_fill never norms, while
+            # pso_skey_parse norms recorded rows, so live draw keys
+            # (blend/mask bits for absent attachments, unpaired depth)
+            # never byte-match resident exact pipelines. Mirror repo
+            # legacy nvn_mtl_legacy.inc pso_key_fill tail. TF caller
+            # (lmap=0, no formats) and merged caller (lmap=1, logical
+            # slots preserved by norm) verified.
+            replace(legacy_renderer,
+                    '    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }\n}',
+                    '    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }\n'
+                    '    pso_key_norm(k, lmap);   // v17 ROOT: live keys must hash the normed bytes recorded rows replay\n}')
+            # Variant-function descriptors never archive-capture in
+            # pso_build either (runtime path): fn_u/dual/fn_p/nonpoint/
+            # TF/hilite all swap plain vs->fn/fs->fn; direct compile.
+            replace(legacy_renderer,
+                    '    id<MTLRenderPipelineState> ps = nvn_cached_render_specialized(g_dev, d, specialized, error);',
+                    '    int dm_variant_fn = d.vertexFunction != vs->fn || (fs && d.fragmentFunction != fs->fn) || !fs || fsfn != nil;\n'
+                    '    id<MTLRenderPipelineState> ps = dm_variant_fn\n'
+                    '        ? [g_dev newRenderPipelineStateWithDescriptor:d error:error]   // v17: variant fn, no archive capture\n'
+                    '        : nvn_cached_render_specialized(g_dev, d, specialized, error);')
+            replace(legacy_renderer,
+                    '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);',
+                    '        ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&retry];   // v17 nonpoint variant: direct, no archive')
+            # Recorded dedupe by normed key pre-build in warm_worker.
+            replace(legacy_renderer,
+                    '        for (NSString *line in rows) {',
+                    '        rows = dm_bake_dedupe_rows(rows);   // v17 normed dedupe pre-build\n'
+                    '        for (NSString *line in rows) {')
+            # BC1 RGB_DXT1 (0x41/0x45) has no alpha: punch-through
+            # blocks leak alpha 0 through ASTC (rainbow/gate doors).
+            # Compose format swizzle alpha=ONE after guest selection:
+            # guest alpha select reads ONE, other channels untouched.
+            # No rebake: view swizzle only. 0x42 RGBA_DXT1 keeps alpha.
+            replace(legacy_renderer,
+                    '    if (format_swizzle && !nvn_fmt_to_mtl(r.has_v && r.v.set_format ? r.v.format : r.t.d.format, &ignored_pf, format_sw)) nvn_fmt_to_mtl(r.t.d.format, &ignored_pf, format_sw);',
+                    '    if (format_swizzle && !nvn_fmt_to_mtl(r.has_v && r.v.set_format ? r.v.format : r.t.d.format, &ignored_pf, format_sw)) nvn_fmt_to_mtl(r.t.d.format, &ignored_pf, format_sw);\n'
+                    '    { uint32_t dm_eff_fmt = r.has_v && r.v.set_format ? r.v.format : r.t.d.format;\n'
+                    '      if (dm_eff_fmt == 0x41 || dm_eff_fmt == 0x45) { format_sw[3] = NVN_SWZ_ONE;   // v17 RGB_DXT1 no-alpha\n'
+                    '          static unsigned dm_a1; if (dm_a1++ < 4) MLOG("[ds-tex] BC1 alpha-one view fmt=%#x tid=%d (guest swizzle composed after format, no rebake)", dm_eff_fmt, tid); } }')
+            # Archive fresh generation after serialize failure.
+            replace('dm/gfx/nvn/nvn_pipeline_cache.h',
+                    'void nvn_cache_flush(void);',
+                    'void nvn_cache_flush(void);\nint nvn_cache_reset_generation(void);   // v17: fresh empty archive, latch cleared, returns generation')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'static int initialized, save_scheduled;',
+                    'static int initialized, save_scheduled, cache_generation;\nstatic id<MTLDevice> cache_device;')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    initialized = 1;',
+                    '    initialized = 1; cache_device = device;')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    PCLOG("identity=%s loaded=%d disabled=%d", key.UTF8String, stats.loaded, stats.disabled);',
+                    '    PCLOG("identity=%s loaded=%d disabled=%d generation=%d file=%s size=%llu", key.UTF8String, stats.loaded, stats.disabled, cache_generation, cache_file.UTF8String, (unsigned long long)(attr ? [attr fileSize] : 0));')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'void nvn_cache_flush_async(void) {',
+                    'int nvn_cache_reset_generation(void) {   // v17 serialize poison: fresh generation, no permanent latch\n'
+                    '    pthread_mutex_lock(&cache_mu);\n'
+                    '    if (!archive || !cache_device) { pthread_mutex_unlock(&cache_mu); return cache_generation; }\n'
+                    '    NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:cache_file error:nil];\n'
+                    '    MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];\n'
+                    '    NSError *error = nil;\n'
+                    '    id<MTLBinaryArchive> fresh = [cache_device newBinaryArchiveWithDescriptor:d error:&error];\n'
+                    '    if (!fresh) { PCLOG("fresh generation failed: %s; latch retained", error.localizedDescription.UTF8String); pthread_mutex_unlock(&cache_mu); return cache_generation; }\n'
+                    '    archive = fresh; cache_generation++;\n'
+                    '    PCLOG("fresh archive generation=%d identity_file=%s old_size=%llu added=%llu saved=%llu write_failed=%d -> added/saved restart, latch cleared", cache_generation, cache_file.UTF8String, (unsigned long long)(attr ? [attr fileSize] : 0), stats.added, stats.saved, stats.write_failed);\n'
+                    '    stats.added = stats.saved = 0; stats.write_failed = 0; stats.loaded = 0;\n'
+                    '    pthread_mutex_unlock(&cache_mu);\n'
+                    '    return cache_generation;\n'
+                    '}\n'
+                    'void nvn_cache_flush_async(void) {')
             replace(legacy_renderer,
                     'void mtl_drain(void) { pso_learning_drain_timeout(100);',
                     'void mtl_drain(void) { dm_bake_suspend_flush(); pso_learning_drain_timeout(100);')
@@ -214,7 +286,7 @@ def classic_engine(cache):
                     '            return;\n'
                     '        }\n'
                     '        char title[128];\n'
-                    '        snprintf(title, sizeof title, "Building shaders + textures (failed %u, skipped %u)", failed, skipped);\n'
+                    '        snprintf(title, sizeof title, "Building shaders + textures + pipelines (failed %u, skipped %u)", failed, skipped);\n'
                     '        front_progress(title, (long)done, (long)(total ? total : 1));\n'
                     '    }];\n'
                     '    (void)timer;\n'
@@ -333,7 +405,7 @@ def classic_engine(cache):
                     '    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && d.fragmentFunction == fs->fn && [why containsString:@"primitive_id"]) {\n'
                     '        d.fragmentFunction = fs->fn_p;   // main0_q: layer = dm_prim [[buffer(28)]]\n'
                     '        NSError *retry = nil;\n'
-                    '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);\n'
+                    '        ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&retry];   // v17 prim-emu variant: direct, never archive\n'
                     '        if (ps) { atomic_store(&fs->prim_emu, 1); if (error) *error = nil;\n'
                     '            static _Atomic int noted; if (!atomic_exchange(&noted, 1)) MLOG("[ds-black] prim_emu first pipeline vs=%s fs=%s topology=%u entry=main0_q buffer=28", vs->key, fs->key, k->topology);\n'
                     '        } else if (error) *error = retry;\n'
@@ -609,7 +681,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=16 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=17 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

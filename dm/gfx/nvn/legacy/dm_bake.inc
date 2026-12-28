@@ -42,6 +42,19 @@
 // nvnDeviceSetDepthMode(near=0) is then a no-op. DM_BAKE_DEPTH_ZERO=0
 // restores the old entry for A/B.
 //
+// v17 (tpf-test evidence): ROOT lag bug was live pso_key_fill never
+// norming while recorded rows norm at parse, so resident exact
+// pipelines never matched draws (runtime_new=932, compile spikes
+// 43) -- overlay now norms at fill end. Variant-function descriptors
+// (fn_u/dual/fn_p/nonpoint) build direct+resident, never archive
+// capture; serialize failure quarantines suspects (chain-keyed,
+// survives builds) then starts a FRESH archive generation instead
+// of latching off. Recorded rows dedupe by normed key pre-build;
+// claim accounting logs unique/dup/inserts by kind. Whole-game fill:
+// recorded pairs x observed state templates (cap 8192) direct+
+// resident in the gate, checkpoint skip-valid, second-launch
+// runtime_new=0 target. Textures/shaders already whole-game files.
+//
 // Archive reliability: exact archive-bound builds flush+verify every 8
 // archive adds (saved==added); a suspect is noted ONLY when `added`
 // increments for that row, so a poisoned serialize quarantines at most
@@ -139,6 +152,40 @@ static void dm_bake_ram_log(unsigned long long frame) {
 // archive is the second layer for the next launch, not a substitute
 // for residency this launch. Deferral until gate end holds the warm
 // objects through the bake; count/footprint are logged.
+// Dedupe recorded rows by NORMED key pre-build (v17): pso_skey_parse
+// norms, so re-encoding the parsed row is the canonical identity.
+// v16 claimed 1065 objects for +520 g_pso inserts: ~545 rows were
+// norm-duplicates (blend/mask bits for absent attachments) rebuilt
+// and re-claimed every launch. S/C rows dedupe by line as before.
+static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<NSString *> *rows) {
+    if (!atomic_load(&g_bake_armed)) return rows;
+    NSMutableOrderedSet<NSString *> *out = [NSMutableOrderedSet orderedSet];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSUInteger r_in = 0, r_unique = 0, r_dup = 0, other = 0;
+    char shex[sizeof(pso_skey) * 2 + 1];
+    for (NSString *line in rows) {
+        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+        NSString *idkey = line;
+        if (c.count >= 2 && ([c[0] isEqualToString:@"R"] || [c[0] isEqualToString:@"T"])) {
+            r_in++;
+            pso_skey sk;
+            if (!pso_skey_parse(c[1].UTF8String, &sk)) {
+                sk.k.vs = sk.k.fs = sk.k.fsfn = NULL;
+                pso_skey_hex(&sk, shex);
+                idkey = [NSString stringWithFormat:@"%@\t%s", c[0], shex];
+            }
+        } else other++;
+        if ([seen containsObject:idkey]) { r_dup++; continue; }
+        [seen addObject:idkey];
+        [out addObject:idkey];
+        if (c.count >= 2 && ([c[0] isEqualToString:@"R"] || [c[0] isEqualToString:@"T"])) r_unique++;
+    }
+    MLOG("[bake] recorded dedupe pre-build: rows_in=%lu unique_normed=%lu claim_dup=%lu other_rows=%lu "
+         "(normed key identity; duplicates never built or claimed)",
+         (unsigned long)r_in, (unsigned long)r_unique, (unsigned long)r_dup,
+         (unsigned long)other);
+    return out;
+}
 static _Atomic uint32_t g_bake_exact_resident;
 static void dm_bake_warm_drain(void) {
     if (!atomic_load(&g_bake_armed)) { warm_claim(); return; }
@@ -148,8 +195,37 @@ static void dm_bake_warm_drain(void) {
     n = g_warm_items ? (unsigned long)g_warm_items.count : 0;
     os_unfair_lock_unlock(&g_warm_lock);
     if (!n) return;
+    // Claim accounting by kind (v17): dedupe kind=1 by exact key bytes
+    // (live keys are normed at fill now, recorded rows normed at
+    // parse, so byte identity is the normed identity), drop claim
+    // duplicates before warm_claim, then inserts vs already-present
+    // explains the claimed-vs-resident gap in one line.
+    unsigned long kind_n[3] = {0, 0, 0}, claim_dup = 0;
+    {
+        os_unfair_lock_lock(&g_warm_lock);
+        NSMutableArray<WarmItem *> *keep = [NSMutableArray array];
+        NSMutableSet<NSData *> *seen = [NSMutableSet set];
+        for (WarmItem *item in g_warm_items) {
+            if (item->kind >= 0 && item->kind < 3) kind_n[item->kind]++;
+            if (item->kind == 1) {
+                NSData *kb = [NSData dataWithBytes:&item->pso length:sizeof item->pso];
+                if ([seen containsObject:kb]) { claim_dup++; continue; }
+                [seen addObject:kb];
+            }
+            [keep addObject:item];
+        }
+        [g_warm_items setArray:keep];
+        n = keep.count;
+        os_unfair_lock_unlock(&g_warm_lock);
+    }
     uint32_t before = g_pso.n;
     warm_claim();
+    MLOG("[bake] claim accounting: objects=%lu by_kind shader=%lu pipeline=%lu compute=%lu "
+         "claim_dup_dropped=%lu unique_pipelines=%lu inserts=%u already_present=%lu g_pso=%u",
+         n + claim_dup, kind_n[0], kind_n[1], kind_n[2], claim_dup,
+         kind_n[1] - claim_dup, g_pso.n - before,
+         (kind_n[1] - claim_dup) > (g_pso.n - before)
+             ? (kind_n[1] - claim_dup) - (g_pso.n - before) : 0, g_pso.n);
     atomic_fetch_add(&g_bake_exact_resident, g_pso.n - before);
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     MLOG("[bake] exact resident: claimed %lu recorded exact objects into g_pso "
@@ -220,23 +296,37 @@ static void dm_bake_suspect_note(NSString *item, NSString *detail) {
     pthread_mutex_unlock(&g_bake_suspect_mu);
 }
 static void dm_bake_quarantine_load(NSString *identity) {
+    // Keyed by row hex + translator chain ONLY (v17): device/OS/shader-map
+    // identity churn discarded 66 proven suspects on the v16 launch and
+    // the same batch poisoned serialize again. Legacy "# identity" files
+    // migrate: their R: rows are kept (a row that no longer matches
+    // simply never fires).
     g_bake_quarantine = [NSMutableSet set];
     NSString *path = dm_bake_sibling_path(@"dm_bake_quarantine.tsv");
     NSString *old = path ? [NSString stringWithContentsOfFile:path
                               encoding:NSUTF8StringEncoding error:nil] : nil;
-    if (!old.length) return;
-    NSArray<NSString *> *lines = [old componentsSeparatedByString:@"\n"];
-    if (!lines.count || ![lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
-        MLOG("[bake] quarantine identity changed: ignoring %lu old suspect items",
-             (unsigned long)lines.count);
+    if (!old.length) {
+        MLOG("[bake] quarantine identity=chain:%s bake_identity=%s rows=0 size=0 (no file)",
+             DMSH_CHAIN, identity.UTF8String);
+        return;
+    }
+    NSArray<NSString *> *lines = [old componentsSeparatedByString:@"
+"];
+    NSString *chain_hdr = [NSString stringWithFormat:@"# chain	%s", DMSH_CHAIN];
+    int chain_ok = lines.count && [lines[0] isEqualToString:chain_hdr];
+    int legacy = lines.count && [lines[0] hasPrefix:@"# identity	"];
+    if (!chain_ok && !legacy) {
+        MLOG("[bake] quarantine identity=chain:%s header=%s rows=0 size=%lu ignored=unknown-header",
+             DMSH_CHAIN, lines.count ? lines[0].UTF8String : "-",
+             (unsigned long)[old lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
         return;
     }
     for (NSString *line in lines)
         if ([line hasPrefix:@"R:"]) [g_bake_quarantine addObject:line];
-    if (g_bake_quarantine.count)
-        MLOG("[bake] quarantine: %lu exact rows from the batch that poisoned "
-             "archive serialize will build direct+resident (no archive capture)",
-             (unsigned long)g_bake_quarantine.count);
+    MLOG("[bake] quarantine identity=chain:%s bake_identity=%s rows=%lu size=%lu migrated_legacy=%d: "
+         "suspect exact rows build direct+resident (no archive capture), survive builds",
+         DMSH_CHAIN, identity.UTF8String, (unsigned long)g_bake_quarantine.count,
+         (unsigned long)[old lengthOfBytesUsingEncoding:NSUTF8StringEncoding], legacy);
 }
 static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
     NSString *path = dm_bake_sibling_path(@"dm_bake_quarantine.tsv");
@@ -247,14 +337,16 @@ static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
         if ([item hasPrefix:@"R:"]) [items addObject:item];
     }
     if (!items.count) return;
-    NSMutableString *out = [NSMutableString stringWithFormat:@"# identity\t%@\n", g_bake_identity_cached];
+    NSMutableString *out = [NSMutableString stringWithFormat:@"# chain\t%s\n# bake_identity\t%@\n",
+                            DMSH_CHAIN, g_bake_identity_cached];
     for (NSString *item in [items.allObjects sortedArrayUsingSelector:@selector(compare:)])
         [out appendFormat:@"%@\n", item];
     NSString *tmp = [path stringByAppendingString:@".tmp"];
     if ([out writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil] &&
         rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0)
-        MLOG("[bake] quarantine saved: %lu suspect exact rows for next launch (bisect batch <=8)",
-             (unsigned long)items.count);
+        MLOG("[bake] quarantine saved identity=chain:%s rows=%lu size=%lu suspect exact rows for next launch (bisect batch <=8)",
+             DMSH_CHAIN, (unsigned long)items.count,
+             (unsigned long)[out lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
     else MLOG("[RED] [bake] quarantine save failed at %s", path.UTF8String);
 }
 // Flush + verify. Returns 1 only when every added pipeline is proven
@@ -275,15 +367,16 @@ static int dm_bake_archive_flush(const char *why) {
     uint32_t flush_n = atomic_fetch_add(&g_bake_flush_n, 1) + 1;
     int verified = !cs.write_failed && cs.saved == cs.added;
     atomic_store(&g_bake_archive_verified, verified);
-    if (cs.write_failed && !atomic_exchange(&g_bake_archive_dead, 1)) {
+    if (cs.write_failed) {
         pthread_mutex_lock(&g_bake_suspect_mu);
         NSArray<NSString *> *suspects = g_bake_suspects ? [g_bake_suspects copy] : @[];
         pthread_mutex_unlock(&g_bake_suspect_mu);
         MLOG("[RED] [bake] archive write_failed at %s flush: added=%llu saved=%llu "
              "hits=%llu misses=%llu bypassed=%llu; serialize was poisoned by one of "
-             "%lu exact rows since the last verified flush (stage-less "
-             "pipeline in the archive); later saves are latched off this process, "
-             "rest of gate builds direct+resident; recording + resident claim carry persistence",
+             "%lu exact rows since the last verified flush (variant-function "
+             "pipeline in the archive); suspects quarantined, then a FRESH "
+             "archive generation starts (no permanent latch): later plain "
+             "descriptors archive again, variant/quarantined build direct+resident",
              why, (unsigned long long)cs.added, (unsigned long long)cs.saved,
              (unsigned long long)cs.hits, (unsigned long long)cs.misses,
              (unsigned long long)cs.bypassed, (unsigned long)suspects.count);
@@ -293,6 +386,16 @@ static int dm_bake_archive_flush(const char *why) {
             MLOG("[bake] archive-poison suspect %s", s.UTF8String);
         }
         dm_bake_quarantine_save(suspects);
+        int gen = nvn_cache_reset_generation();
+        atomic_store(&g_bake_archive_dead, 0);
+        pthread_mutex_lock(&g_bake_suspect_mu);
+        [g_bake_suspects removeAllObjects];
+        pthread_mutex_unlock(&g_bake_suspect_mu);
+        MLOG("[bake] archive fresh generation=%d after serialize failure at %s: "
+             "write_failed latch cleared, added/saved restart, quarantine rows=%lu",
+             gen, why, (unsigned long)(g_bake_quarantine ? g_bake_quarantine.count : 0));
+        verified = 0;
+        atomic_store(&g_bake_archive_verified, 0);
     } else if (verified) {
         pthread_mutex_lock(&g_bake_suspect_mu);
         [g_bake_suspects removeAllObjects];
@@ -338,6 +441,20 @@ static id<MTLRenderPipelineState> dm_bake_direct_build(pso_key *k, NvShader *vs,
     }
     id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:d error:error];
     NSString *why = error && *error ? (*error).localizedDescription : nil;
+    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && d.fragmentFunction == fs->fn &&
+        [why containsString:@"primitive_id"]) {
+        // Guard black AO, direct: main0_q retry, NO archive capture, NO
+        // pso_build fallback (v16 fallback re-poisoned serialize).
+        d.fragmentFunction = fs->fn_p;
+        NSError *retry = nil;
+        ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&retry];
+        if (ps) { atomic_store(&fs->prim_emu, 1); if (error) *error = nil;
+            static _Atomic int noted; if (!atomic_exchange(&noted, 1))
+                MLOG("[ds-black] prim_emu first pipeline (direct, no archive) vs=%s fs=%s topology=%u entry=main0_q buffer=28",
+                     vs->key, fs->key, k->topology);
+        } else if (error) *error = retry;
+        why = error && *error ? (*error).localizedDescription : nil;
+    }
     if (!ps && nonpoint && d.vertexFunction == vs->fn && [why containsString:@"point size"]) {
         NSError *retry = nil;
         id<MTLFunction> fn = nonpoint_vertex(vs, &retry);
@@ -363,17 +480,29 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
     NSString *item = row_hex ? [@"R:" stringByAppendingString:row_hex] : nil;
     int quarantined = item && [g_bake_quarantine containsObject:item];
     int stageless = (!fs && !fsfn) || k->fsfn == TF_MARK;
-    if (stageless || quarantined || atomic_load(&g_bake_archive_dead)) {
+    // Variant-function descriptors never enter the binary archive
+    // (v17, proven poison: serialize "expecting fragment stage in
+    // pipeline no. 10" at added=16): fn_u (all-uint), dual-source,
+    // fn_p prim-emu, non-point vertex, specialized/merged fsfn.
+    int variant = fsfn != nil || k->fsfn != NULL;
+    if (fs && !fsfn) {
+        if (fs->fn_u && legacy_pso_all_uint(k, fs, merged)) variant = 1;
+        if (fs->has_dual && k->cfmt[0] && (!merged || k->lmap[0] == 0) &&
+            (k->blend_en & 1) && !pf_int_kind(k->cfmt[0]) &&
+            blend_reads_src1(k->blend[0])) variant = 1;
+        if (fs->fn_p && dm_ds_prim_on()) variant = 1;
+    }
+    if (k->topology != MTLPrimitiveTopologyClassPoint && k->fsfn != TF_MARK &&
+        nonpoint_sources_manifest()[@"shaders"][@(vs->key)]) variant = 1;
+    if (stageless || quarantined || variant || atomic_load(&g_bake_archive_dead)) {
         if (quarantined) atomic_fetch_add(&g_bake_exact_quar, 1);
         else atomic_fetch_add(&g_bake_exact_direct, 1);
+        if (variant) { static _Atomic uint32_t vn;
+            if (atomic_fetch_add(&vn, 1) < 4)
+                MLOG("[bake] variant-function descriptor direct+resident (no archive capture) vs=%s fs=%s topology=%u",
+                     vs->key, fs ? fs->key : "-", k->topology); }
         NSError *e = nil;
         id<MTLRenderPipelineState> ps = dm_bake_direct_build(k, vs, fs, fsfn, merged, &e);
-        if (!ps && fs && [e.localizedDescription containsString:@"primitive_id"]) {
-            // Guard black AO: prim-emu retry lives in pso_build only.
-            MLOG("[bake] direct exact build hit primitive_id vs=%s fs=%s: "
-                 "falling back to pso_build (AO prim-emu retry)", vs->key, fs->key);
-            ps = pso_build(k, vs, fs, fsfn, merged, specialized, &e);
-        }
         if (error) *error = ps ? nil : e;
         return ps;
     }
@@ -580,6 +709,8 @@ typedef struct {
     pthread_mutex_t mu;
     _Atomic uint32_t built, failed, skipped, finished;
     _Atomic uint32_t sh_ok, sh_fail, sh_skip, ex_ok, ex_fail;
+    _Atomic uint32_t syn_ok, syn_fail, syn_skip, syn_stopped;
+    int archive_verified_prev;
     _Atomic uint32_t fail_logged;
     uint32_t since_sync;
     uint64_t t0;
@@ -590,21 +721,25 @@ typedef struct {
 static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString *why) {
     // result: 0 built, 1 failed, 2 skipped (checkpoint-verified)
     int exact_local = [item hasPrefix:@"X:"];
+    int synthetic = [item hasPrefix:@"P:"];
     if (result == 0) { atomic_fetch_add(&c->built, 1);
-        atomic_fetch_add(exact_local ? &c->ex_ok : &c->sh_ok, 1); }
-    else if (result == 1) { atomic_fetch_add(&c->failed, 1); atomic_fetch_add(&g_prepare_failed, 1);
-        atomic_fetch_add(exact_local ? &c->ex_fail : &c->sh_fail, 1);
-        if (atomic_fetch_add(&c->fail_logged, 1) < 8)
+        atomic_fetch_add(synthetic ? &c->syn_ok : exact_local ? &c->ex_ok : &c->sh_ok, 1); }
+    else if (result == 1) { atomic_fetch_add(&c->failed, 1);
+        // Synthetic speculation failures are expected (invalid state
+        // combos); they never mark the gate failed.
+        if (!synthetic) atomic_fetch_add(&g_prepare_failed, 1);
+        atomic_fetch_add(synthetic ? &c->syn_fail : exact_local ? &c->ex_fail : &c->sh_fail, 1);
+        if (!synthetic && atomic_fetch_add(&c->fail_logged, 1) < 8)
             MLOG("[bake] first-failure %s: %s", item.UTF8String,
                  (why ?: @"unknown").UTF8String); }
     else { atomic_fetch_add(&c->skipped, 1); atomic_fetch_add(&g_prepare_skipped, 1);
-        atomic_fetch_add(&c->sh_skip, 1); }
+        atomic_fetch_add(synthetic ? &c->syn_skip : &c->sh_skip, 1); }
     atomic_fetch_add(&g_prepare_done, 1);
     uint32_t fin = atomic_fetch_add(&c->finished, 1) + 1;
     // Exact-local rows are never checkpoint-skipped: rebuilt resident in
     // the gate every launch (nothing else persists them). Shader items
     // checkpoint for resumable skip-valid.
-    if (result != 2 && !exact_local) {
+    if (result != 2 && !exact_local) {   // S: shaders + P: synthetic checkpoint; X: rebuilt resident every launch
         pthread_mutex_lock(&c->mu);
         if (result == 0) { [c->done_ok addObject:item]; [c->done_fail removeObject:item]; }
         else { [c->done_fail addObject:item]; [c->done_ok removeObject:item]; }
@@ -644,9 +779,9 @@ static void dm_bake_checkpoint_compact(dm_bake_ctx *c, NSString *identity,
     NSMutableString *out = [NSMutableString stringWithFormat:@"# identity\t%@\n", identity];
     NSUInteger ok_n = 0, fail_n = 0;
     for (NSString *item in [c->done_ok.allObjects sortedArrayUsingSelector:@selector(compare:)])
-        if ([item hasPrefix:@"S:"]) { [out appendFormat:@"ok\t%@\n", item]; ok_n++; }
+        if ([item hasPrefix:@"S:"] || [item hasPrefix:@"P:"]) { [out appendFormat:@"ok\t%@\n", item]; ok_n++; }
     for (NSString *item in [c->done_fail.allObjects sortedArrayUsingSelector:@selector(compare:)])
-        if ([item hasPrefix:@"S:"]) { [out appendFormat:@"fail\t%@\n", item]; fail_n++; }
+        if ([item hasPrefix:@"S:"] || [item hasPrefix:@"P:"]) { [out appendFormat:@"fail\t%@\n", item]; fail_n++; }
     [out appendFormat:archive_verified
         ? @"# archive_verified\tadded=%llu\tsaved=%llu\n"
         : @"# archive_unverified\tadded=%llu\tsaved=%llu\twrite_failed=%d\n",
@@ -687,6 +822,194 @@ static NSUInteger dm_bake_count_rows(NSString *path) {
         if (line.length && ![line hasPrefix:@"#"]) n++;
     }
     return n;
+}
+
+// ---- whole-game pipeline fill (bazomba-style, v17) ----
+// Exact descriptors for unvisited areas cannot be enumerated from
+// MTD/FLVER in this session (no parser; material state is runtime),
+// so fill = recorded shader pairs x observed state templates:
+// every plain recorded row is a base (attr/stream layout stays the
+// one its vertex shader actually used), varied one dimension at a
+// time first (cfmt set, depth pair, blend template, topology), then
+// cfmt x depth and cfmt x blend crosses. Deduped by normed key
+// against every recorded row, hard cap DM_BAKE_FILL_CAP (default
+// 8192), direct+resident in the gate, archive as second layer,
+// checkpoint P: items skip-valid on resume/second launch when the
+// previous archive verified (archive hit then serves the draw;
+// runtime_new target 0). DM_BAKE_FILL=0 off. Footprint guard stops
+// the fill rather than jetsamming the gate.
+static NSString *dm_bake_row_item(NSString *hex) {
+    NSString *d = dm_bake_digest([hex dataUsingEncoding:NSUTF8StringEncoding]);
+    return [@"P:" stringByAppendingString:[d substringToIndex:24]];
+}
+static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recorded,
+                                   int workers) {
+    const char *fe = getenv("DM_BAKE_FILL");
+    if (fe && !strcmp(fe, "0")) { MLOG("[bake] pipeline fill DM_BAKE_FILL=0 off"); return; }
+    const char *ce = getenv("DM_BAKE_FILL_CAP");
+    NSUInteger cap = ce ? (NSUInteger)atoi(ce) : 8192;
+    if (cap > 8192) cap = 8192;
+    NSMutableArray<NSData *> *bases = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableDictionary<NSData *, NSNumber *> *cfmt_freq = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSData *, NSNumber *> *depth_freq = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSData *, NSNumber *> *blend_freq = [NSMutableDictionary dictionary];
+    NSMutableSet<NSNumber *> *topologies = [NSMutableSet set];
+    char shex[sizeof(pso_skey) * 2 + 1];
+    NSUInteger recorded_unique = 0;
+    for (NSString *line in recorded) {
+        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+        if (c.count < 2) continue;
+        pso_skey sk;
+        if (pso_skey_parse(c[1].UTF8String, &sk)) continue;
+        sk.k.vs = sk.k.fs = sk.k.fsfn = NULL;
+        pso_skey_hex(&sk, shex);
+        NSString *hex = @(shex);
+        if ([seen containsObject:hex]) continue;
+        [seen addObject:hex]; recorded_unique++;
+        if (sk.merged || sk.fz || !sk.fs[0] || !sk.vs[0]) continue;
+        [bases addObject:[NSData dataWithBytes:&sk length:sizeof sk]];
+        NSData *cf = [NSData dataWithBytes:sk.k.cfmt length:sizeof sk.k.cfmt];
+        cfmt_freq[cf] = @(cfmt_freq[cf].unsignedLongValue + 1);
+        uint32_t dp[2] = {sk.k.dfmt, sk.k.sfmt};
+        NSData *dd = [NSData dataWithBytes:dp length:sizeof dp];
+        depth_freq[dd] = @(depth_freq[dd].unsignedLongValue + 1);
+        struct { uint32_t blend_en, chmask, a2c; blend_st blend[8]; } bt;
+        bt.blend_en = sk.k.blend_en; bt.chmask = sk.k.chmask; bt.a2c = sk.k.a2c;
+        memcpy(bt.blend, sk.k.blend, sizeof bt.blend);
+        NSData *bd = [NSData dataWithBytes:&bt length:sizeof bt];
+        blend_freq[bd] = @(blend_freq[bd].unsignedLongValue + 1);
+        [topologies addObject:@(sk.k.topology)];
+    }
+    NSArray<NSData *> *cfmts = [cfmt_freq keysSortedByValueUsingComparator:
+        ^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    NSArray<NSData *> *depths = [depth_freq keysSortedByValueUsingComparator:
+        ^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    NSArray<NSData *> *blends = [blend_freq keysSortedByValueUsingComparator:
+        ^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+    if (cfmts.count > 5) cfmts = [cfmts subarrayWithRange:NSMakeRange(0, 5)];
+    if (depths.count > 6) depths = [depths subarrayWithRange:NSMakeRange(0, 6)];
+    if (blends.count > 8) blends = [blends subarrayWithRange:NSMakeRange(0, 8)];
+    NSMutableArray<NSString *> *cand = [NSMutableArray array];
+    // Candidate generation in priority rounds; dedupe by normed hex.
+    for (int round = 0; round < 6 && cand.count < cap; round++) {
+        for (NSData *bd in bases) {
+            if (cand.count >= cap) break;
+            pso_skey base; [bd getBytes:&base length:sizeof base];
+            NSMutableArray<NSData *> *variants = [NSMutableArray array];
+            if (round == 0) for (NSData *cf in cfmts) {
+                pso_skey v = base; memcpy(v.k.cfmt, cf.bytes, sizeof v.k.cfmt);
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 1) for (NSData *dd in depths) {
+                pso_skey v = base; const uint32_t *dp = dd.bytes;
+                v.k.dfmt = dp[0]; v.k.sfmt = dp[1];
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 2) for (NSData *bl in blends) {
+                pso_skey v = base;
+                const struct { uint32_t blend_en, chmask, a2c; blend_st blend[8]; } *bt = bl.bytes;
+                v.k.blend_en = bt->blend_en; v.k.chmask = bt->chmask; v.k.a2c = bt->a2c;
+                memcpy(v.k.blend, bt->blend, sizeof v.k.blend);
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 3) for (NSNumber *tp in topologies) {
+                pso_skey v = base; v.k.topology = (uint8_t)tp.unsignedIntValue;
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 4) for (NSData *cf in cfmts) for (NSData *dd in depths) {
+                pso_skey v = base; memcpy(v.k.cfmt, cf.bytes, sizeof v.k.cfmt);
+                const uint32_t *dp = dd.bytes; v.k.dfmt = dp[0]; v.k.sfmt = dp[1];
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 5) for (NSData *cf in cfmts) for (NSData *bl in blends) {
+                pso_skey v = base; memcpy(v.k.cfmt, cf.bytes, sizeof v.k.cfmt);
+                const struct { uint32_t blend_en, chmask, a2c; blend_st blend[8]; } *bt = bl.bytes;
+                v.k.blend_en = bt->blend_en; v.k.chmask = bt->chmask; v.k.a2c = bt->a2c;
+                memcpy(v.k.blend, bt->blend, sizeof v.k.blend);
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            }
+            for (NSData *vd in variants) {
+                if (cand.count >= cap) break;
+                pso_skey v; [vd getBytes:&v length:sizeof v];
+                v.k.vs = v.k.fs = v.k.fsfn = NULL;
+                pso_key_norm(&v.k, 0);
+                pso_skey_hex(&v, shex);
+                NSString *hex = @(shex);
+                if ([seen containsObject:hex]) continue;
+                [seen addObject:hex];
+                [cand addObject:hex];
+            }
+        }
+    }
+    MLOG("[bake] pipeline fill enumeration: recorded_unique_normed=%lu plain_bases=%lu "
+         "templates cfmt_sets=%lu depth_pairs=%lu blend_templates=%lu topologies=%lu "
+         "synthetic_candidates=%lu cap=%lu (recorded pairs x observed state, "
+         "one-dimension rounds first; MTD/FLVER enumeration not available in session)",
+         (unsigned long)recorded_unique, (unsigned long)bases.count,
+         (unsigned long)cfmts.count, (unsigned long)depths.count,
+         (unsigned long)blends.count, (unsigned long)topologies.count,
+         (unsigned long)cand.count, (unsigned long)cap);
+    if (!cand.count) return;
+    atomic_fetch_add(&g_prepare_total, (uint32_t)cand.count);
+    g_pso_quiet = 1;
+    NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
+    pthread_mutex_t dict_mu = PTHREAD_MUTEX_INITIALIZER;
+    __block _Atomic NSUInteger next = 0;
+    dispatch_group_t g = dispatch_group_create();
+    for (int w = 0; w < workers; w++)
+        dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (;;) {
+                NSUInteger i = atomic_fetch_add(&next, 1);
+                if (i >= cand.count) break;
+                prepare_foreground_wait();
+                @autoreleasepool {
+                    NSString *hex = cand[i];
+                    NSString *item = dm_bake_row_item(hex);
+                    int recorded_item = dm_bake_checkpointed(ctxp, item);
+                    if (recorded_item == 2 ||
+                        (recorded_item == 1 && ctxp->archive_verified_prev)) {
+                        dm_bake_finish(ctxp, item, 2, @"checkpoint skip-valid");
+                        continue;
+                    }
+                    if ((i & 63) == 0 && dm_bake_footprint() > (1750ull << 20)) {
+                        atomic_fetch_add(&ctxp->syn_stopped, 1);
+                        dm_bake_finish(ctxp, item, 2, @"footprint guard");
+                        continue;
+                    }
+                    pso_skey sk;
+                    if (pso_skey_parse(hex.UTF8String, &sk)) {
+                        dm_bake_finish(ctxp, item, 1, @"synthetic parse"); continue;
+                    }
+                    NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
+                    NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
+                    pthread_mutex_lock(&dict_mu);
+                    NvShader *vs = warm_shader(dict, vkey, sk.vs_stage);
+                    NvShader *fs = warm_shader(dict, fkey, sk.fs_stage);
+                    pthread_mutex_unlock(&dict_mu);
+                    if (!vs || !fs) { dm_bake_finish(ctxp, item, 1, @"synthetic shader load"); continue; }
+                    pso_key k = sk.k;
+                    k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL;
+                    NSError *e = nil;
+                    id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs, nil, 0,
+                        vs->specialized || fs->specialized, &e, hex);
+                    if (ps) {
+                        WarmItem *wi = [WarmItem new];
+                        wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
+                        wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
+                        warm_enqueue(wi);
+                        dm_bake_finish(ctxp, item, 0, nil);
+                    } else dm_bake_finish(ctxp, item, 1,
+                             e.localizedDescription ?: @"synthetic descriptor rejected");
+                }
+            }
+        });
+    dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+    g_pso_quiet = 0;
+    [dict removeAllObjects];
+    MLOG("[bake] pipeline fill done: candidates=%lu built_resident=%u failed_speculative=%u "
+         "skipped_valid=%u footprint_stopped=%u footprint=%lluMB "
+         "(second launch target: runtime_new=0, archive hits serve fill rows)",
+         (unsigned long)cand.count, atomic_load(&ctxp->syn_ok),
+         atomic_load(&ctxp->syn_fail), atomic_load(&ctxp->syn_skip),
+         atomic_load(&ctxp->syn_stopped),
+         (unsigned long long)(dm_bake_footprint() >> 20));
+    dm_bake_archive_flush("fill-end");
 }
 
 static void dm_bake_run(void) {
@@ -749,16 +1072,20 @@ static void dm_bake_run(void) {
         if (lines.count && [lines[0] isEqualToString:[@"# identity\t" stringByAppendingString:identity]]) {
             for (NSString *line in lines) {
                 NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-                if (c.count >= 2 && [c[0] isEqualToString:@"ok"] && [c[1] hasPrefix:@"S:"])
+                if (c.count >= 2 && [c[0] isEqualToString:@"ok"] &&
+                    ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
                     [ctxp->done_ok addObject:c[1]];
-                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"] && [c[1] hasPrefix:@"S:"])
+                else if (c.count >= 2 && [c[0] isEqualToString:@"fail"] &&
+                         ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
                     [ctxp->done_fail addObject:c[1]];
+                else if ([line hasPrefix:@"# archive_verified"])
+                    ctxp->archive_verified_prev = 1;
             }
             [ctxp->done_fail minusSet:ctxp->done_ok];
-            MLOG("[bake] checkpoint resume: %lu ok + %lu failed shaders already "
-                 "recorded for this identity (depth_zero=%d)",
+            MLOG("[bake] checkpoint resume: %lu ok + %lu failed items already "
+                 "recorded for this identity (depth_zero=%d archive_verified_prev=%d)",
                  (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count,
-                 atomic_load(&g_bake_depth_zero));
+                 atomic_load(&g_bake_depth_zero), ctxp->archive_verified_prev);
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
             [ctxp->file seekToEndOfFile];
         } else {
@@ -871,6 +1198,53 @@ static void dm_bake_run(void) {
              (unsigned long)exact_local.count);
     }
 
+    // Phase 3: whole-game pipeline fill from every recorded row
+    // (user + seed + local). Seed staging note: pso_manifest.tsv seed
+    // rows would stage privately via inputs (workflow cp into the
+    // profile beside shader_map.tsv), but no recorded rows exist
+    // host-side to stage (device pso_user.tsv never left the phone;
+    // only counts/suspect hex in logs), so seed=0 and the fill bases
+    // are this device's recorded rows. Shader variants persist as
+    // metallib files already (entry_u/entry_d/entry_p in the same
+    // libraries); census them by name so the log proves it.
+    {
+        NSUInteger eu = 0, ed = 0, ep = 0, libs = 0, jsons = 0;
+        for (NSString *name in [NSFileManager.defaultManager
+                 contentsOfDirectoryAtPath:g_msl_dir error:nil]) {
+            if ([name hasSuffix:@".metallib"]) libs++;
+            else if ([name hasSuffix:@".json"]) {
+                jsons++;
+                NSString *j = [NSString stringWithContentsOfFile:
+                    [g_msl_dir stringByAppendingPathComponent:name]
+                    encoding:NSUTF8StringEncoding error:nil];
+                if ([j containsString:@"entry_u"]) eu++;
+                if ([j containsString:@"entry_d"]) ed++;
+                if ([j containsString:@"entry_p"]) ep++;
+            }
+        }
+        MLOG("[bake] shader-variant census (persisted metallib files): metallibs=%lu "
+             "shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu dir=%s",
+             (unsigned long)libs, (unsigned long)jsons, (unsigned long)eu,
+             (unsigned long)ed, (unsigned long)ep, g_msl_dir.UTF8String);
+    }
+    {
+        NSMutableArray<NSString *> *recorded = [NSMutableArray arrayWithArray:exact_local];
+        for (NSString *path in @[pso_user_path() ?: @"", seed_path]) {
+            NSString *txt = path.length ? [NSString stringWithContentsOfFile:path
+                encoding:NSUTF8StringEncoding error:nil] : nil;
+            for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
+                NSString *line = [raw stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if ([line hasPrefix:@"R\t"] || [line hasPrefix:@"T\t"])
+                    [recorded addObject:line];
+            }
+        }
+        MLOG("[bake] pipeline fill recorded rows: total=%lu user=%lu seed=%lu local=%lu "
+             "(seed=0: no host-side recorded rows to stage privately; device rows are the bases)",
+             (unsigned long)recorded.count, (unsigned long)recorded_user,
+             (unsigned long)seed_rows, (unsigned long)exact_local.count);
+        dm_bake_synthetic_fill(ctxp, recorded, workers);
+    }
     int archive_verified = dm_bake_archive_flush("gate-end");
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     dm_bake_checkpoint_compact(ctxp, identity, archive_verified, &cs);
@@ -879,6 +1253,7 @@ static void dm_bake_run(void) {
     MLOG("[bake] done total=%u gate_total=%u shaders ok=%u failed=%u skipped=%u "
          "census=%u/%lu exact-local ok=%u failed=%u recorded-user=%lu seed=%lu "
          "exact archive=%u direct=%u quarantined=%u exact_resident=%u g_pso=%u "
+         "fill built=%u failed=%u skipped=%u stopped=%u "
          "resident shader cache=%lu c1_alloc=%lluMB "
          "archive hits=%llu misses=%llu added=%llu saved=%llu write_failed=%d "
          "archive_verified=%d flushes=%u flush_ms_total=%llu %.1fs",
@@ -889,7 +1264,9 @@ static void dm_bake_run(void) {
          (unsigned long)recorded_user, (unsigned long)seed_rows,
          atomic_load(&g_bake_exact_archive), atomic_load(&g_bake_exact_direct),
          atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident),
-         g_pso.n, (unsigned long)(g_shcache ? g_shcache.count : 0),
+         g_pso.n, atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_fail),
+         atomic_load(&ctxp->syn_skip), atomic_load(&ctxp->syn_stopped),
+         (unsigned long)(g_shcache ? g_shcache.count : 0),
          (unsigned long long)(g_c1_alloc_bytes >> 20),
          cs.hits, cs.misses, cs.added, cs.saved, cs.write_failed,
          archive_verified, atomic_load(&g_bake_flush_n),

@@ -162,6 +162,8 @@ typedef struct {
 static ds_tex_stat g_ds_tex[DS_TEX_CLASSES];
 static uint64_t g_ds_tex_unmapped, g_ds_tex_srgb, g_ds_tex_nomip,
                 g_ds_tex_swizzle, g_ds_tex_3d, g_ds_tex_cube;
+static uint64_t g_ds_tex_fmt41, g_ds_tex_fmt42, g_ds_tex_fmt44, g_ds_tex_fmt45;
+static uint64_t g_ds_tex_large_first, g_ds_tex_large_changed;
 static _Atomic uint64_t g_ds_cache_hit, g_ds_cache_miss, g_ds_cache_populated,
     g_ds_cache_evicted, g_ds_cache_corrupt, g_ds_cache_dropped,
     g_ds_cache_files, g_ds_cache_bytes;
@@ -620,7 +622,7 @@ static void ds_tex_census_maybe(void) {
     uint64_t frame = atomic_load(&g_cur_frame);
     if (frame - last_frame < 300) return;
     last_frame = frame;
-    char line[1400]; int at = snprintf(line, sizeof line, "[ds-tex] frame=%llu", (unsigned long long)frame);
+    char line[1900]; int at = snprintf(line, sizeof line, "[ds-tex] frame=%llu", (unsigned long long)frame);
     for (int c = 0; c < DS_TEX_CLASSES && at < (int)sizeof line - 160; c++) {
         ds_tex_stat *s = &g_ds_tex[c];
         if (!s->first_n && !s->cand_n) continue;
@@ -635,7 +637,9 @@ static void ds_tex_census_maybe(void) {
     uint64_t hit = atomic_load(&g_ds_cache_hit), miss = atomic_load(&g_ds_cache_miss);
     snprintf(line + at, sizeof line - at,
         " cache hit=%llu miss=%llu populated=%llu evicted=%llu corrupt=%llu dropped=%llu files=%llu bytes=%.1fMB coverage=%.1f%%of10992 hit_rate=%.1f%% distinct_eligible=%llu"
-        " fucked unmapped=%llu bc6h_bc7_decomp=%llu srgb=%llu nomip=%llu swizzle_set=%llu tex3d=%llu cube=%llu",
+        " fucked unmapped=%llu bc6h_bc7_decomp=%llu srgb=%llu nomip=%llu swizzle_set=%llu tex3d=%llu cube=%llu"
+        " fmt_split 0x41_rgb_dxt1=%llu 0x42_rgba_dxt1=%llu 0x44_dxt5=%llu 0x45_rgb_dxt1_srgb=%llu"
+        " large_first=%llu large_changed_reup=%llu",
         (unsigned long long)hit, (unsigned long long)miss,
         (unsigned long long)atomic_load(&g_ds_cache_populated),
         (unsigned long long)atomic_load(&g_ds_cache_evicted),
@@ -650,7 +654,11 @@ static void ds_tex_census_maybe(void) {
         (unsigned long long)(g_ds_tex[6].first_n + g_ds_tex[7].first_n),
         (unsigned long long)g_ds_tex_srgb, (unsigned long long)g_ds_tex_nomip,
         (unsigned long long)g_ds_tex_swizzle, (unsigned long long)g_ds_tex_3d,
-        (unsigned long long)g_ds_tex_cube);
+        (unsigned long long)g_ds_tex_cube,
+        (unsigned long long)g_ds_tex_fmt41, (unsigned long long)g_ds_tex_fmt42,
+        (unsigned long long)g_ds_tex_fmt44, (unsigned long long)g_ds_tex_fmt45,
+        (unsigned long long)g_ds_tex_large_first,
+        (unsigned long long)g_ds_tex_large_changed);
     MLOG("%s", line);
 }
 // Bake-gate census line; the whole-game TPF phase runs right after
@@ -677,6 +685,20 @@ static id<MTLTexture> dm_ds_tex_first_upload(const tex_t *t, uint64_t *stamp) {
     uint32_t pf_check = 0; uint8_t swz[4];
     if (!nvn_fmt_to_mtl(t->d.format, &pf_check, swz) || !pf_check) g_ds_tex_unmapped++;
     if (t->d.format >= 0x45 && t->d.format <= 0x48) g_ds_tex_srgb++;
+    if (t->d.format == 0x41) g_ds_tex_fmt41++;
+    else if (t->d.format == 0x42) g_ds_tex_fmt42++;
+    else if (t->d.format == 0x44) g_ds_tex_fmt44++;
+    else if (t->d.format == 0x45) g_ds_tex_fmt45++;
+    if (t->L.size >= (4ull << 20)) {
+        // 7.9MB/frame spike attribution (v17): log every large first
+        // upload; the v16 spikes were a ~8.5MB nonBC first upload at
+        // a loading transition, not a hash-skip bypass.
+        g_ds_tex_large_first++;
+        MLOG("[ds-tex] large first upload fmt=%#x %ux%ux%u levels=%u target=%d bytes=%.2fMB serial=%llu frame=%llu",
+             t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels,
+             t->d.target, t->L.size / 1048576.0, (unsigned long long)t->serial,
+             (unsigned long long)atomic_load(&g_cur_frame));
+    }
     if (t->d.levels <= 1) g_ds_tex_nomip++;
     if (t->set_swz) g_ds_tex_swizzle++;
     if (t->d.target == 2) g_ds_tex_3d++;
@@ -756,6 +778,13 @@ static int dm_ds_tex_reupload_skip(NvPkg *pk, const tex_t *t) {
     // return nil (old texture kept, stamp untouched, candidate
     // repeats); only the pk->tex change at the next candidate
     // commits this hash (audit v16).
+    if (t->L.size >= (4ull << 20)) {
+        g_ds_tex_large_changed++;
+        MLOG("[ds-tex] large changed re-upload (hash differs, not skipped) fmt=%#x %ux%ux%u bytes=%.2fMB serial=%llu frame=%llu streak=%u",
+             t->d.format, t->d.width, t->d.height, t->d.depth,
+             t->L.size / 1048576.0, (unsigned long long)t->serial,
+             (unsigned long long)atomic_load(&g_cur_frame), e->changed_streak);
+    }
     e->pending = 1; e->pending_hash = h;
     e->pending_tex = (__bridge const void *)pk->tex;
     if (e->changed_streak < 1000000) e->changed_streak++;
