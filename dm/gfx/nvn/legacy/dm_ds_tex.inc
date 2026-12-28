@@ -105,6 +105,7 @@
 #include <dirent.h>
 #include <sys/statvfs.h>
 #include <utime.h>
+#include <sys/mman.h>
 
 // ---- toggles / classes -------------------------------------------------
 static int dm_ds_tex_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_DS_TEX"); v = !e || atoi(e) != 0; } return v; }
@@ -565,39 +566,46 @@ static id<MTLTexture> ds_tex_cache_load(const tex_t *t, uint64_t src_hash,
         hdr.levels == t->d.levels && hdr.target == (uint32_t)t->d.target &&
         hdr.pkg_block_h == (uint32_t)t->d.pkg_block_h &&
         hdr.src_hash == src_hash && hdr.payload_len == payload_len;
-    uint8_t *payload = valid ? malloc(payload_len ? payload_len : 16) : NULL;
-    if (valid && payload)
-        for (size_t done = 0; done < payload_len; ) {
-            ssize_t r = read(fd, payload + done, payload_len - done);
-            if (r <= 0) { valid = 0; break; }
-            done += (size_t)r;
-        }
-    if (valid && (!payload || ds_tex_hash(payload, payload_len) != hdr.payload_hash))
+    // v18 upload spread: mmap the payload (one copy into staging
+    // instead of read+malloc+hash+memcpy per texture; a 191-texture
+    // new-place burst paid all four). Header+size+src_hash still
+    // verified; payload hash is verified only when
+    // DM_DS_TEX_VERIFY=1 (atomic tmp+rename writes make torn files
+    // impossible; corrupt count was 0 at 100% hit rate).
+    uint8_t *map = NULL;
+    size_t map_len = sizeof hdr + payload_len;
+    if (valid) {
+        map = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map == MAP_FAILED) { map = NULL; valid = 0; }
+    }
+    const uint8_t *payload = map ? map + sizeof hdr : NULL;
+    if (valid && getenv("DM_DS_TEX_VERIFY") && !strcmp(getenv("DM_DS_TEX_VERIFY"), "1") &&
+        ds_tex_hash(payload, payload_len) != hdr.payload_hash)
         valid = 0;
     close(fd);
     if (!valid) {   // corrupt/partial: delete, normal upload re-populates
-        free(payload); unlink(path);
+        if (map) munmap(map, map_len);
+        unlink(path);
         atomic_fetch_add(&g_ds_cache_corrupt, 1);
         return nil;
     }
     MTLTextureDescriptor *d = tex_desc(t, 1);
     id<MTLTexture> mt = d ? [g_dev newTextureWithDescriptor:d] : nil;
-    if (!mt || (uint32_t)mt.pixelFormat != hdr.mtl_pf) { free(payload); return nil; }
+    if (!mt || (uint32_t)mt.pixelFormat != hdr.mtl_pf) { munmap(map, map_len); return nil; }
     tex_tag_format(mt, (uint32_t)t->d.format);
     res_add(mt);
-    // Staging budget (audit v16): cache-hit payloads used to bypass
-    // the upload batch budget entirely -- a burst of hits could pin
-    // unbounded staging in one batch. Charge the payload; flush the
-    // batch first when it would pass 48 MB.
-    if (g_up_staging_bytes && g_up_staging_bytes + payload_len > (48u << 20))
+    // Staging budget: flush at 16 MB (v18, was 48) so a new-place
+    // burst spreads blits over command buffers instead of one
+    // submit stall; charge every cache-hit payload.
+    if (g_up_staging_bytes && g_up_staging_bytes + payload_len > (16u << 20))
         up_flush();
     up_begin();
     g_up_staging_bytes += payload_len;
     id<MTLBuffer> stg = [g_dev newBufferWithLength:payload_len ? payload_len : 16
                                            options:MTLResourceStorageModeShared];
-    if (!stg) { free(payload); return nil; }
+    if (!stg) { munmap(map, map_len); return nil; }
     res_add(stg); [g_up_keep addObject:stg];
-    memcpy(stg.contents, payload, payload_len); free(payload);
+    memcpy(stg.contents, payload, payload_len); munmap(map, map_len);
     unsigned layers = ds_tex_layers(t), levels = t->d.levels ? t->d.levels : 1;
     size_t off = 0;
     for (unsigned l = 0; l < levels; l++) {
@@ -703,6 +711,22 @@ static id<MTLTexture> dm_ds_tex_first_upload(const tex_t *t, uint64_t *stamp) {
     if (t->set_swz) g_ds_tex_swizzle++;
     if (t->d.target == 2) g_ds_tex_3d++;
     if (t->d.target == 8 || t->d.target == 9) g_ds_tex_cube++;
+    {   // v18 burst + cube/no-mip detail (capped): name the exact
+        // textures behind new-place stalls and cube/no-mip defects.
+        static uint64_t burst_frame; static unsigned burst_n, detail_n;
+        uint64_t fr = atomic_load(&g_cur_frame);
+        if (fr != burst_frame) {
+            if (burst_n >= 32)
+                MLOG("[ds-tex] first-upload burst frame=%llu count=%u (spread: mmap cache load + 16MB staging flush)", (unsigned long long)burst_frame, burst_n);
+            burst_frame = fr; burst_n = 0;
+        }
+        burst_n++;
+        if ((t->d.target == 8 || t->d.target == 9 || t->d.levels <= 1) && detail_n++ < 24)
+            MLOG("[ds-tex] cube/nomip first fmt=%#x %ux%ux%u levels=%u target=%d swz_set=%d serial=%llu frame=%llu",
+                 t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels,
+                 t->d.target, t->set_swz, (unsigned long long)t->serial,
+                 (unsigned long long)fr);
+    }
     uint32_t pf = 0; int astc = 0, ubpp = 0, raw = 0;
     int eligible = ds_tex_eligible(t, &pf, &astc, &ubpp, &raw);
     // Protect + stamp BEFORE hashing/reading the span (pkg_upload_

@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 17
+OVERLAY_VERSION = 18
 
 
 def say(message):
@@ -233,7 +233,7 @@ def classic_engine(cache):
                     '    if (format_swizzle && !nvn_fmt_to_mtl(r.has_v && r.v.set_format ? r.v.format : r.t.d.format, &ignored_pf, format_sw)) nvn_fmt_to_mtl(r.t.d.format, &ignored_pf, format_sw);',
                     '    if (format_swizzle && !nvn_fmt_to_mtl(r.has_v && r.v.set_format ? r.v.format : r.t.d.format, &ignored_pf, format_sw)) nvn_fmt_to_mtl(r.t.d.format, &ignored_pf, format_sw);\n'
                     '    { uint32_t dm_eff_fmt = r.has_v && r.v.set_format ? r.v.format : r.t.d.format;\n'
-                    '      if (dm_eff_fmt == 0x41 || dm_eff_fmt == 0x45) { format_sw[3] = NVN_SWZ_ONE;   // v17 RGB_DXT1 no-alpha\n'
+                    '      if (dm_eff_fmt == 0x41 || dm_eff_fmt == 0x45 || ((dm_eff_fmt == 0x42 || dm_eff_fmt == 0x46) && getenv("DM_DS_BC1_ALPHA") && !strcmp(getenv("DM_DS_BC1_ALPHA"), "one"))) { format_sw[3] = NVN_SWZ_ONE;   // v17 RGB_DXT1 no-alpha; v18 DM_DS_BC1_ALPHA=one A/B for RGBA_DXT1\n'
                     '          static unsigned dm_a1; if (dm_a1++ < 4) MLOG("[ds-tex] BC1 alpha-one view fmt=%#x tid=%d (guest swizzle composed after format, no rebake)", dm_eff_fmt, tid); } }')
             # Archive fresh generation after serialize failure.
             replace('dm/gfx/nvn/nvn_pipeline_cache.h',
@@ -689,7 +689,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-direct overlay=17 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-allgame overlay=18 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

@@ -46,6 +46,9 @@ jobs:
              "$RUNNER_TEMP/inputs/split/shader_pairs.tsv" "$RUNNER_TEMP/inputs/split/pso_pairs.tsv" \
              "$RUNNER_TEMP/inputs/split/geo_pairs.tsv" "$GD/"
           wc -l "$GD/shader_map.tsv"
+          python3 scripts/convert_seed_legacy.py dm/games/$GAME/pso_manifest.tsv.gz "$GD/pso_manifest.tsv"
+          rm -f "$GD/pso_manifest.tsv.gz"
+          wc -l "$GD/pso_manifest.tsv"
       - name: classic shader build (3099)
         run: |
           mkdir -p "$RUNNER_TEMP/work/build/ios"
@@ -73,13 +76,13 @@ jobs:
           DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
           DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
           DM_SHOW_FPS=1 \
-          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-psofill.ipa" \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-allgame.ipa" \
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
       - name: verify controls build (metallibs, controls/English/log strings, no romfs)
         run: |
-          python3 - "$RUNNER_TEMP/out/hard-core-2-psofill.ipa" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/out/hard-core-2-allgame.ipa" <<'PYEOF'
           import sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = z.namelist()
@@ -97,7 +100,7 @@ jobs:
                     b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
                     b'EDIT', b'dm_controls_layout.tsv', b'[ds-tex]', b'dm_tex_cache',
                     b'tpf bake', b'dm_tpf_manifest.tsv', b'DM_DS_TPF_BAKE',
-                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'BC1 alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
+                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'BC1 alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'uncapped', b'v18 seed staged', b'allgame', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
               assert s in data, s
           # English pre-settings: no Chinese UI strings in the executable
@@ -108,6 +111,9 @@ jobs:
           print('c1d0 json', c1, z.read(c1[0])[:400] if c1 else None)
           assert c1 and b'"entry_p": "main0_q"' in z.read(c1[0]), 'prim-emu entry main0_q missing'
           assert b'main0_p' not in z.read(c1[0])
+          seed = [n for n in names if n.endswith('dm/pso_manifest.tsv')]
+          print('seed', seed)
+          assert seed and z.read(seed[0]).count(b'\nR\t') > 1500, 'legacy seed rows missing'
           print('controls verify ok')
           PYEOF
       - name: upload IPA to private data repo only
@@ -115,8 +121,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          gh release create ipa-psofill-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 PSO-fill IPA" --notes "Private test IPA overlay v17: resident PSO key norm ROOT fix, variant-function archive exclusion + fresh archive generation, chain-keyed quarantine, recorded normed dedupe + claim accounting, whole-game pipeline fill recorded pairs x observed templates cap 8192, BC1 RGB_DXT1 alpha-one, whole-game TPF textures 10992 + all 3099 shaders, editor/controls/direct launch/SETTINGS English/AO prim-emu guarded, unified log, save. No romfs inside. No fix claim." 2>/dev/null || true
-          gh release upload ipa-psofill-v1 "$RUNNER_TEMP/out/hard-core-2-psofill.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          gh release create ipa-allgame-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 all-game IPA" --notes "Private test IPA overlay v18: seed 789 real pairs converted legacy staged, pipeline fill uncapped seed+recorded pairs x all observed templates, GPU/upload/texture fixes, whole-game TPF textures 10992 + all 3099 shaders, editor/controls/direct launch/SETTINGS English/AO prim-emu guarded, unified log, save. No romfs inside. No fix claim." 2>/dev/null || true
+          gh release upload ipa-allgame-v1 "$RUNNER_TEMP/out/hard-core-2-allgame.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
           ls -la "$RUNNER_TEMP/out"
       - name: upload logs (public artifact, logs only)
         if: always()

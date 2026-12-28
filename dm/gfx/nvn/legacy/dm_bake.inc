@@ -51,7 +51,7 @@
 // survives builds) then starts a FRESH archive generation instead
 // of latching off. Recorded rows dedupe by normed key pre-build;
 // claim accounting logs unique/dup/inserts by kind. Whole-game fill:
-// recorded pairs x observed state templates (cap 8192) direct+
+// seed+recorded pairs x observed state templates (uncapped v18) direct+
 // resident in the gate, checkpoint skip-valid, second-launch
 // runtime_new=0 target. Textures/shaders already whole-game files.
 //
@@ -864,9 +864,12 @@ static NSUInteger dm_bake_count_rows(NSString *path) {
 // every plain recorded row is a base (attr/stream layout stays the
 // one its vertex shader actually used), varied one dimension at a
 // time first (cfmt set, depth pair, blend template, topology), then
-// cfmt x depth and cfmt x blend crosses. Deduped by normed key
-// against every recorded row, hard cap DM_BAKE_FILL_CAP (default
-// 8192), direct+resident in the gate, archive as second layer,
+// cfmt x depth, cfmt x blend and depth x blend crosses. Deduped by
+// normed key against every recorded row, NO cap by default (v18:
+// the 8192 cap cut round 5 and Hamza's census was never whole;
+// enumeration is counted before building and bounded by bases x
+// observed templates; DM_BAKE_FILL_CAP is a dev override only),
+// direct+resident in the gate, archive as second layer,
 // checkpoint P: items skip-valid on resume/second launch when the
 // previous archive verified (archive hit then serves the draw;
 // runtime_new target 0). DM_BAKE_FILL=0 off. Footprint guard stops
@@ -883,8 +886,8 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
     if (fe && !strcmp(fe, "0")) { MLOG("[bake] pipeline fill DM_BAKE_FILL=0 off");
         atomic_store(&g_bake_synth_phase, 0); return; }
     const char *ce = getenv("DM_BAKE_FILL_CAP");
-    NSUInteger cap = ce ? (NSUInteger)atoi(ce) : 8192;
-    if (cap > 8192) cap = 8192;
+    NSUInteger cap = ce ? (NSUInteger)atoi(ce) : 0;   // 0 = uncapped bounded enumeration (v18)
+    if (!cap) cap = NSUIntegerMax;
     NSMutableArray<NSData *> *bases = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSMutableDictionary<NSData *, NSNumber *> *cfmt_freq = [NSMutableDictionary dictionary];
@@ -923,12 +926,11 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
         ^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
     NSArray<NSData *> *blends = [blend_freq keysSortedByValueUsingComparator:
         ^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
-    if (cfmts.count > 5) cfmts = [cfmts subarrayWithRange:NSMakeRange(0, 5)];
-    if (depths.count > 6) depths = [depths subarrayWithRange:NSMakeRange(0, 6)];
-    if (blends.count > 8) blends = [blends subarrayWithRange:NSMakeRange(0, 8)];
+    // v18: every observed template, no truncation (blend had 11
+    // observed, code kept 8). Counts are logged before building.
     NSMutableArray<NSString *> *cand = [NSMutableArray array];
     // Candidate generation in priority rounds; dedupe by normed hex.
-    for (int round = 0; round < 6 && cand.count < cap; round++) {
+    for (int round = 0; round < 7 && cand.count < cap; round++) {
         for (NSData *bd in bases) {
             if (cand.count >= cap) break;
             pso_skey base; [bd getBytes:&base length:sizeof base];
@@ -953,6 +955,13 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                 pso_skey v = base; memcpy(v.k.cfmt, cf.bytes, sizeof v.k.cfmt);
                 const uint32_t *dp = dd.bytes; v.k.dfmt = dp[0]; v.k.sfmt = dp[1];
                 [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
+            } else if (round == 6) for (NSData *dd in depths) for (NSData *bl in blends) {
+                pso_skey v = base;
+                const uint32_t *dp = dd.bytes; v.k.dfmt = dp[0]; v.k.sfmt = dp[1];
+                const struct { uint32_t blend_en, chmask, a2c; blend_st blend[8]; } *bt = bl.bytes;
+                v.k.blend_en = bt->blend_en; v.k.chmask = bt->chmask; v.k.a2c = bt->a2c;
+                memcpy(v.k.blend, bt->blend, sizeof v.k.blend);
+                [variants addObject:[NSData dataWithBytes:&v length:sizeof v]];
             } else if (round == 5) for (NSData *cf in cfmts) for (NSData *bl in blends) {
                 pso_skey v = base; memcpy(v.k.cfmt, cf.bytes, sizeof v.k.cfmt);
                 const struct { uint32_t blend_en, chmask, a2c; blend_st blend[8]; } *bt = bl.bytes;
@@ -976,12 +985,12 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
     g_bake_recorded_unique = recorded_unique;
     MLOG("[bake] pipeline fill enumeration: recorded_unique_normed=%lu plain_bases=%lu "
          "templates cfmt_sets=%lu depth_pairs=%lu blend_templates=%lu topologies=%lu "
-         "synthetic_candidates=%lu cap=%lu (recorded pairs x observed state, "
+         "synthetic_candidates=%lu cap=%s (seed+recorded pairs x observed state, "
          "one-dimension rounds first; MTD/FLVER enumeration not available in session)",
          (unsigned long)recorded_unique, (unsigned long)bases.count,
          (unsigned long)cfmts.count, (unsigned long)depths.count,
          (unsigned long)blends.count, (unsigned long)topologies.count,
-         (unsigned long)cand.count, (unsigned long)cap);
+         (unsigned long)cand.count, cap == NSUIntegerMax ? "uncapped" : [[NSString stringWithFormat:@"%lu", (unsigned long)cap] UTF8String]);
     if (!cand.count) { g_bake_fill_ms = (bp_now() - fill_t0) / 1000000ull;
         atomic_store(&g_bake_synth_phase, 0); return; }
     atomic_fetch_add(&g_prepare_total, (uint32_t)cand.count);
@@ -1005,7 +1014,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                         dm_bake_finish(ctxp, item, 2, @"checkpoint skip-valid");
                         continue;
                     }
-                    if ((i & 63) == 0 && dm_bake_footprint() > (1750ull << 20)) {
+                    if ((i & 15) == 0 && dm_bake_footprint() > (1750ull << 20)) {
                         atomic_fetch_add(&ctxp->syn_stopped, 1);
                         dm_bake_finish(ctxp, item, 2, @"footprint guard");
                         continue;
@@ -1279,12 +1288,11 @@ static void dm_bake_run(void) {
     }
 
     // Phase 3: whole-game pipeline fill from every recorded row
-    // (user + seed + local). Seed staging note: pso_manifest.tsv seed
-    // rows would stage privately via inputs (workflow cp into the
-    // profile beside shader_map.tsv), but no recorded rows exist
-    // host-side to stage (device pso_user.tsv never left the phone;
-    // only counts/suspect hex in logs), so seed=0 and the fill bases
-    // are this device's recorded rows. Shader variants persist as
+    // (user + seed + local). v18 seed: profile pso_manifest.tsv.gz
+    // (789 real pairs, Mac captures) converted to legacy rows by
+    // scripts/convert_seed_legacy.py in CI and staged beside
+    // shader_map.tsv; samples>1 dropped. Fill bases are seed +
+    // this device's recorded rows. Shader variants persist as
     // metallib files already (entry_u/entry_d/entry_p in the same
     // libraries); census them by name so the log proves it.
     NSUInteger var_eu = 0, var_ed = 0, var_ep = 0, var_libs = 0, var_jsons = 0;
@@ -1324,7 +1332,7 @@ static void dm_bake_run(void) {
             }
         }
         MLOG("[bake] pipeline fill recorded rows: total=%lu user=%lu seed=%lu local=%lu "
-             "(seed=0: no host-side recorded rows to stage privately; device rows are the bases)",
+             "(v18 seed staged: 789 real pairs converted legacy, samples=1 only)",
              (unsigned long)recorded.count, (unsigned long)recorded_user,
              (unsigned long)seed_rows, (unsigned long)exact_local.count);
         dm_bake_synthetic_fill(ctxp, recorded, workers);
@@ -1411,7 +1419,7 @@ static void dm_bake_run(void) {
              atomic_load(&g_bake_exact_archive), atomic_load(&g_bake_exact_direct),
              atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident), g_pso.n);
         MLOG("[ds-census] class=canonical_pipelines total=0 built=0 skipped=0 failed=0 ms=0 (dropped: 0/236 matched exact draws, archive poison; exact+fill replace it)");
-        MLOG("[ds-census] class=fill_pipelines total=%u built_resident=%u skipped_valid=%u failed_speculative_invalid=%u footprint_stopped=%u ms=%llu (recorded pairs x observed templates cap 8192; speculative invalid combos are attempted+counted, not required census)",
+        MLOG("[ds-census] class=fill_pipelines total=%u built_resident=%u skipped_valid=%u failed_speculative_invalid=%u footprint_stopped=%u ms=%llu (seed+recorded pairs x observed templates uncapped; speculative invalid combos attempted+counted, footprint-stopped retry next launch)",
              atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
                  atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped),
              atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_skip),

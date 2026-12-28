@@ -287,6 +287,12 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (&dm_ds_cam_lat_us_max ? dm_ds_cam_lat_us_max : 0) / 1000.0,
          (unsigned long long)(dm_prim_subdraws - ds_prev_prim_sub),
          (unsigned long long)(dm_prim_gate_rejects - ds_prev_prim_rej));
+    { uint64_t bw_l=0,bw_s=0,bw_f=0; mtl_bw(&bw_l,&bw_s,&bw_f);
+      static uint64_t prev_bw_l, prev_bw_s;
+      MLOG("[ds-gpu] frame=%llu att_load=%.1fMB/frame att_store=%.1fMB/frame full_rw_passes=%llu thermal=%ld (v18: seed+uncapped fill, mmap cache, 16MB staging)",
+           frame, (bw_l-prev_bw_l)/300.0/1048576.0, (bw_s-prev_bw_s)/300.0/1048576.0,
+           (unsigned long long)bw_f, (long)NSProcessInfo.processInfo.thermalState);
+      prev_bw_l=bw_l; prev_bw_s=bw_s; }
     MLOG("[ds-verify] frame=%llu runtime_new_added=%llu dadded300=%llu runtime_miss=%llu dmiss300=%llu "
          "archive saved=%llu write_failed=%d loaded=%d pso_compile300 n=%llu ms=%.1f "
          "draws_per_frame=%.0f bc_tex=%lluMB dbc300=%lldMB spikes50=%llu "
