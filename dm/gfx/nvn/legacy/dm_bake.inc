@@ -1332,7 +1332,7 @@ static void dm_bake_run(void) {
             }
         }
         MLOG("[bake] pipeline fill recorded rows: total=%lu user=%lu seed=%lu local=%lu "
-             "(v18 seed staged: 789 real pairs converted legacy, samples=1 only)",
+             "(v19 seed staged: 789 real pairs converted legacy, samples=1 only)",
              (unsigned long)recorded.count, (unsigned long)recorded_user,
              (unsigned long)seed_rows, (unsigned long)exact_local.count);
         dm_bake_synthetic_fill(ctxp, recorded, workers);
