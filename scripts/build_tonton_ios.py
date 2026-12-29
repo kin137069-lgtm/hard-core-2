@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 19
+OVERLAY_VERSION = 23
 
 
 def say(message):
@@ -266,6 +266,21 @@ def classic_engine(cache):
                     '    return cache_generation;\n'
                     '}\n'
                     'void nvn_cache_flush_async(void) {')
+            # v23 archive identity stability: c1_full.tsv is regenerated
+            # by each CI shader build and orphaned the previous archive
+            # identity on update (loaded=0, hits tiny) even though chain,
+            # shader_map and fixups were unchanged. Pipeline binaries are
+            # partitioned by CACHE_ABI+game+chain+device+OS+fixups+
+            # shader_map; c1 guard table is not a descriptor input.
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '[@[@"shader_map.tsv", @"c1_full.tsv"] containsObject:name]',
+                    '[@[@"shader_map.tsv"] containsObject:name]   // v23 stable archive identity across updates')
+            # v23 fresh generation must not destroy the previous saved
+            # archive file when the new generation later serializes.
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    archive = fresh; cache_generation++;\n',
+                    '    if (attr && [attr fileSize] > 0) { NSString *prev = [cache_file stringByAppendingFormat:@".prev-%d", cache_generation]; [NSFileManager.defaultManager removeItemAtPath:prev error:nil]; [NSFileManager.defaultManager moveItemAtPath:cache_file toPath:prev error:nil]; PCLOG("fresh generation preserved previous archive file=%s size=%llu", prev.UTF8String, (unsigned long long)[attr fileSize]); }\n'
+                    '    archive = fresh; cache_generation++;\n')
             replace(legacy_renderer,
                     'void mtl_drain(void) { pso_learning_drain_timeout(100);',
                     'void mtl_drain(void) { dm_bake_suspend_flush(); pso_learning_drain_timeout(100);')
@@ -296,7 +311,7 @@ def classic_engine(cache):
                     '        }\n'
                     '        char title[160];\n'
                     '        uint32_t built = done > skipped + failed ? done - skipped - failed : 0;\n'
-                    '        snprintf(title, sizeof title, "Building shaders + textures + pipelines (built %u, skipped-valid %u, failed %u)", built, skipped, failed);\n'
+                    '        snprintf(title, sizeof title, "%s shaders + textures + pipelines (built %u, skipped-valid %u, failed %u)", skipped >= built ? "Verifying" : "Building", built, skipped, failed);\n'
                     '        front_progress(title, (long)done, (long)(total ? total : 1));\n'
                     '    }];\n'
                     '    (void)timer;\n'
@@ -691,7 +706,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v22 overlay=22 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v23 overlay=23 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

@@ -80,6 +80,18 @@
 // watermark, no seq) keep trusting all recorded P: ok, so progress
 // already on the phone is preserved across the install-over.
 //
+// v23 frozen census (Hamza v22 pics 99,105/255,404 + 3,763/17,725):
+// completed 206,297 census identity/checkpoint were trusted, but bulk
+// recording resident gate pipelines filled pso_user.tsv to 16,384 and
+// fed back into warm exact + fill enumeration (255,404). A completed
+// marker+checkpoint identity now freezes exact/fill: frozen rows are
+// verifying/skipped-valid, fill is checkpoint-verified without
+// re-enumeration, only truly new exact rows build, and the first
+// runtime record poll baselines resident gate pipelines instead of
+// recording them as new user rows. Snapshot dm_bake_frozen_rows.tsv
+// preserves the frozen set install-over; legacy marker migration
+// partitions by completed exact count/order. Identity change rebuilds.
+//
 // Archive reliability: exact archive-bound builds flush+verify every 8
 // archive adds (saved==added); a suspect is noted ONLY when `added`
 // increments for that row, so a poisoned serialize quarantines at most
@@ -109,6 +121,16 @@ int dm_bake_enabled(void) {
 static _Atomic int g_bake_armed, g_bake_depth_zero;
 static NSString *dm_bake_identity_cached_get(void);
 static void dm_bake_quarantine_load(NSString *identity);
+static NSString *dm_bake_sibling_path(NSString *name);
+static void dm_bake_frozen_load(NSString *identity);
+static int g_bake_frozen, g_bake_frozen_snapshot;
+static uint64_t g_bake_frozen_textures, g_bake_frozen_shaders;
+static uint64_t g_bake_frozen_exact, g_bake_frozen_fill, g_bake_frozen_fill_failed;
+static uint64_t g_bake_frozen_gate_total, g_bake_delta_exact_unique;
+static uint64_t g_bake_frozen_exact_skipped;
+static NSMutableSet<NSString *> *g_bake_frozen_warm_rows, *g_bake_frozen_local_rows;
+static NSMutableArray<NSString *> *g_bake_frozen_warm_skipped, *g_bake_frozen_local_skipped;
+static NSMutableArray<NSString *> *g_bake_delta_warm_rows, *g_bake_delta_local_rows;
 static void dm_bake_arm(void) {
     int on = dm_bake_enabled();
     atomic_store(&g_bake_armed, on);
@@ -128,6 +150,7 @@ static void dm_bake_arm(void) {
     // Identity + quarantine before warm exact builds, so quarantined
     // poisoners build direct from the first warm row.
     dm_bake_quarantine_load(dm_bake_identity_cached_get());
+    dm_bake_frozen_load(dm_bake_identity_cached_get());
 }
 
 static uint64_t dm_bake_footprint(void) {
@@ -177,6 +200,19 @@ static void dm_bake_ram_log(unsigned long long frame) {
 // archive is the second layer for the next launch, not a substitute
 // for residency this launch. Deferral until gate end holds the warm
 // objects through the bake; count/footprint are logged.
+static NSString *dm_bake_normed_row(NSString *line) {
+    NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+    if (c.count >= 2 && ([c[0] isEqualToString:@"R"] || [c[0] isEqualToString:@"T"])) {
+        pso_skey sk;
+        if (!pso_skey_parse(c[1].UTF8String, &sk)) {
+            char shex[sizeof(pso_skey) * 2 + 1];
+            sk.k.vs = sk.k.fs = sk.k.fsfn = NULL;
+            pso_skey_hex(&sk, shex);
+            return [NSString stringWithFormat:@"%@\t%s", c[0], shex];
+        }
+    }
+    return line;
+}
 // Dedupe recorded rows by NORMED key pre-build (v17): pso_skey_parse
 // norms, so re-encoding the parsed row is the canonical identity.
 // v16 claimed 1065 objects for +520 g_pso inserts: ~545 rows were
@@ -209,7 +245,56 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
          "(normed key identity; duplicates never built or claimed)",
          (unsigned long)r_in, (unsigned long)r_unique, (unsigned long)r_dup,
          (unsigned long)other);
-    return out;
+    if (!g_bake_frozen) {
+        g_bake_delta_warm_rows = [out.array mutableCopy];
+        return out;
+    }
+    NSMutableOrderedSet<NSString *> *delta = [NSMutableOrderedSet orderedSet];
+    g_bake_frozen_warm_skipped = [NSMutableArray array];
+    if (g_bake_frozen_snapshot) {
+        for (NSString *line in out)
+            if ([g_bake_frozen_warm_rows containsObject:line])
+                [g_bake_frozen_warm_skipped addObject:line];
+            else [delta addObject:line];
+    } else {
+        // Legacy migration: seed+old user rows precede appended rows,
+        // so completed warm unique rows are the first exact-minus-local
+        // entries; the tail is the truly new delta. Snapshot below
+        // makes every later launch exact by row identity.
+        NSUInteger local_now = 0;
+        NSString *ltxt = [NSString stringWithContentsOfFile:
+            dm_bake_sibling_path(@"dm_bake_exact_local.tsv")
+            encoding:NSUTF8StringEncoding error:nil];
+        NSMutableSet<NSString *> *lseen = [NSMutableSet set];
+        for (NSString *raw in [ltxt componentsSeparatedByString:@"\n"]) {
+            NSString *line = [raw stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (([line hasPrefix:@"R\t"] || [line hasPrefix:@"T\t"]) &&
+                ![lseen containsObject:line]) { [lseen addObject:line]; local_now++; }
+        }
+        NSUInteger frozen_warm = g_bake_frozen_exact > local_now
+            ? (NSUInteger)(g_bake_frozen_exact - local_now) : 0;
+        if (frozen_warm > out.count) frozen_warm = out.count;
+        NSUInteger i = 0;
+        for (NSString *line in out) {
+            if (i++ < frozen_warm) [g_bake_frozen_warm_skipped addObject:line];
+            else [delta addObject:line];
+        }
+    }
+    g_bake_delta_warm_rows = [delta.array mutableCopy];
+    g_bake_delta_exact_unique += delta.count;
+    g_bake_frozen_exact_skipped += g_bake_frozen_warm_skipped.count;
+    atomic_fetch_add(&g_prepare_done,
+        (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup));
+    atomic_fetch_add(&g_prepare_skipped,
+        (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup));
+    MLOG("[bake] frozen census exact verify: frozen_skipped_valid=%lu truly_new=%lu "
+         "duplicates_skipped=%lu snapshot=%d (completed exact rows never rebuild; "
+         "only truly new exact rows build resident)",
+         (unsigned long)g_bake_frozen_warm_skipped.count,
+         (unsigned long)delta.count, (unsigned long)r_dup,
+         g_bake_frozen_snapshot);
+    return delta;
 }
 static _Atomic uint32_t g_bake_exact_resident;
 static void dm_bake_warm_drain(void) {
@@ -331,6 +416,84 @@ static NSString *dm_bake_sibling_path(NSString *name) {
     const char *save = getenv("DM_SAVE");
     if (!save || !*save) return nil;
     return [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
+}
+static void dm_bake_frozen_load(NSString *identity) {
+    g_bake_frozen = 0; g_bake_frozen_snapshot = 0;
+    g_bake_frozen_warm_rows = [NSMutableSet set];
+    g_bake_frozen_local_rows = [NSMutableSet set];
+    NSString *marker_path = dm_bake_sibling_path(@"dm_bake_complete.tsv");
+    NSString *marker = marker_path ? [NSString stringWithContentsOfFile:marker_path
+        encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (!marker.length) {
+        MLOG("[bake] frozen census none: no completed marker, census builds/resumes normally");
+        return;
+    }
+    NSString *marker_identity = nil;
+    for (NSString *line in [marker componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+        if ([line hasPrefix:@"# dm_bake complete identity="]) {
+            NSString *rest = [line substringFromIndex:
+                @"# dm_bake complete identity=".length];
+            marker_identity = [rest componentsSeparatedByString:@" "].firstObject;
+        } else if (c.count >= 2 && [c[0] isEqualToString:@"textures"])
+            g_bake_frozen_textures = strtoull(c[1].UTF8String, NULL, 10);
+        else if (c.count >= 2 && [c[0] isEqualToString:@"shaders"])
+            g_bake_frozen_shaders = strtoull(c[1].UTF8String, NULL, 10);
+        else if (c.count >= 2 && [c[0] isEqualToString:@"exact_pipelines"])
+            g_bake_frozen_exact = strtoull(c[1].UTF8String, NULL, 10);
+        else if (c.count >= 5 && [c[0] isEqualToString:@"fill_pipelines"]) {
+            g_bake_frozen_fill = strtoull(c[1].UTF8String, NULL, 10);
+            g_bake_frozen_fill_failed = strtoull(c[4].UTF8String, NULL, 10);
+        } else if (c.count >= 2 && [c[0] isEqualToString:@"gate_total"])
+            g_bake_frozen_gate_total = strtoull(c[1].UTF8String, NULL, 10);
+    }
+    NSString *checkpoint_path = dm_bake_checkpoint_path();
+    NSString *checkpoint = checkpoint_path ?
+        [NSString stringWithContentsOfFile:checkpoint_path
+            encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString *checkpoint_head = [checkpoint componentsSeparatedByString:@"\n"].firstObject;
+    int identity_ok = marker_identity && [marker_identity isEqualToString:identity];
+    int checkpoint_ok = checkpoint_head &&
+        [checkpoint_head isEqualToString:[@"# identity\t" stringByAppendingString:identity]];
+    if (!identity_ok || !checkpoint_ok || !g_bake_frozen_fill) {
+        MLOG("[bake] frozen census invalidated: marker_identity=%s checkpoint_identity_ok=%d "
+             "fill=%llu current_identity=%s (identity change rebuilds census)",
+             marker_identity.UTF8String ?: "-", checkpoint_ok,
+             (unsigned long long)g_bake_frozen_fill, identity.UTF8String);
+        return;
+    }
+    NSString *snap_path = dm_bake_sibling_path(@"dm_bake_frozen_rows.tsv");
+    NSString *snap = snap_path ? [NSString stringWithContentsOfFile:snap_path
+        encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (snap.length) {
+        NSArray<NSString *> *lines = [snap componentsSeparatedByString:@"\n"];
+        NSString *want = [@"# identity\t" stringByAppendingString:identity];
+        if (lines.count && [lines[0] isEqualToString:want]) {
+            for (NSString *line in lines) {
+                if ([line hasPrefix:@"W\t"])
+                    [g_bake_frozen_warm_rows addObject:
+                        dm_bake_normed_row([line substringFromIndex:2])];
+                else if ([line hasPrefix:@"L\t"])
+                    [g_bake_frozen_local_rows addObject:
+                        dm_bake_normed_row([line substringFromIndex:2])];
+            }
+            g_bake_frozen_snapshot = g_bake_frozen_warm_rows.count > 0;
+        }
+    }
+    g_bake_frozen = 1;
+    MLOG("[bake] frozen census verify identity=%s textures=%llu shaders=%llu "
+         "exact=%llu fill=%llu gate_total=%llu snapshot=%d warm_rows=%lu local_rows=%lu "
+         "(completed census never rebuilds on update; verifying/skipped-valid, "
+         "only truly new exact rows build)",
+         identity.UTF8String,
+         (unsigned long long)g_bake_frozen_textures,
+         (unsigned long long)g_bake_frozen_shaders,
+         (unsigned long long)g_bake_frozen_exact,
+         (unsigned long long)g_bake_frozen_fill,
+         (unsigned long long)g_bake_frozen_gate_total,
+         g_bake_frozen_snapshot,
+         (unsigned long)g_bake_frozen_warm_rows.count,
+         (unsigned long)g_bake_frozen_local_rows.count);
 }
 static void dm_bake_suspect_note(NSString *item, NSString *detail) {
     pthread_mutex_lock(&g_bake_suspect_mu);
@@ -596,8 +759,8 @@ static void dm_bake_suspend_flush(void) {
 #define DM_BAKE_RECORD_MAX_ROWS 16384
 static NSMutableOrderedSet<NSString *> *g_rec_user_rows, *g_rec_local_rows;
 static NSMutableSet<NSString *> *g_rec_seen;
-static int g_rec_loaded, g_rec_failed;
-static uint64_t g_rec_last_poll_ns, g_rec_last_n, g_rec_unrecordable, g_rec_dropped;
+static int g_rec_loaded, g_rec_failed, g_rec_baseline_done;
+static uint64_t g_rec_last_poll_ns, g_rec_last_n, g_rec_unrecordable, g_rec_dropped, g_rec_rotated;
 // Slot fingerprints (key hash + value pointer) from the last poll:
 // only slots whose fingerprint changed are encoded (pso_skey_from +
 // hex + NSString) -- the old poll re-encoded the whole table every
@@ -672,7 +835,9 @@ static void dm_bake_record_poll(unsigned long long frame, int force) {
             if (!pso_user_path()) { g_rec_failed = 1; MLOG("[RED] [bake-record] no DM_PSO_USER/DM_SAVE path: exact pipelines cannot persist"); }
         }
         if (g_rec_failed) return;
-        NSUInteger new_user = 0, new_local = 0;
+        int baseline = !g_rec_baseline_done;
+        g_rec_baseline_done = 1;
+        NSUInteger new_user = 0, new_local = 0, baseline_rows = 0;
         char shex[sizeof(pso_skey) * 2 + 1];
         if (g_rec_fp_cap != g_pso.cap) {
             free(g_rec_fp); free(g_rec_fp_val);
@@ -716,10 +881,20 @@ static void dm_bake_record_poll(unsigned long long frame, int force) {
             else { row = [@"R\t" stringByAppendingString:hex]; dst = g_rec_user_rows; }
             if ([g_rec_seen containsObject:row]) continue;
             [g_rec_seen addObject:row];
-            if (dst.count >= DM_BAKE_RECORD_MAX_ROWS) { g_rec_dropped++; continue; }
+            if (baseline) { baseline_rows++; continue; }
+            if (dst.count >= DM_BAKE_RECORD_MAX_ROWS) {
+                [dst removeObjectAtIndex:0]; g_rec_rotated++;
+            }
             [dst addObject:row];
             if (dst == g_rec_user_rows) new_user++; else new_local++;
         }
+        if (baseline)
+            MLOG("[bake-record] baseline resident gate pipelines=%lu g_pso=%u "
+                 "user=%lu local=%lu (resident census rows are not recorded as new; "
+                 "only later runtime pipelines record, cap rotates oldest)",
+                 (unsigned long)baseline_rows, g_pso.n,
+                 (unsigned long)g_rec_user_rows.count,
+                 (unsigned long)g_rec_local_rows.count);
         if (new_user || new_local) {
             // Atomic rewrite + fsync off the submit thread (serial queue,
             // last write wins); a kill mid-write keeps the previous file.
@@ -1191,6 +1366,31 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
     atomic_store(&g_bake_synth_phase, 0);
 }
 
+static void dm_bake_frozen_fill_verify(dm_bake_ctx *ctxp) {
+    uint64_t fill_t0 = bp_now();
+    NSUInteger checkpoint_ok = 0, checkpoint_fail = 0;
+    for (NSString *item in ctxp->done_ok)
+        if ([item hasPrefix:@"P:"]) checkpoint_ok++;
+    for (NSString *item in ctxp->done_fail)
+        if ([item hasPrefix:@"P:"]) checkpoint_fail++;
+    atomic_fetch_add(&g_prepare_total, (uint32_t)g_bake_frozen_fill);
+    atomic_fetch_add(&g_prepare_done, (uint32_t)g_bake_frozen_fill);
+    atomic_fetch_add(&g_prepare_skipped, (uint32_t)g_bake_frozen_fill);
+    atomic_fetch_add(&ctxp->skipped, (uint32_t)g_bake_frozen_fill);
+    atomic_fetch_add(&ctxp->syn_skip, (uint32_t)g_bake_frozen_fill);
+    g_bake_recorded_unique = g_bake_frozen_exact + g_bake_delta_exact_unique;
+    g_bake_fill_ms = (bp_now() - fill_t0) / 1000000ull;
+    MLOG("[bake] frozen census fill verify: total=%llu built=0 skipped_valid=%llu "
+         "failed_speculative=%llu checkpoint_ok=%lu checkpoint_fail=%lu trusted=%lu "
+         "truly_new_exact=%llu (fill not re-enumerated or rebuilt; checkpoint identity "
+         "and watermark verify completed census)",
+         (unsigned long long)g_bake_frozen_fill,
+         (unsigned long long)g_bake_frozen_fill,
+         (unsigned long long)g_bake_frozen_fill_failed,
+         (unsigned long)checkpoint_ok, (unsigned long)checkpoint_fail,
+         (unsigned long)ctxp->done_trusted.count,
+         (unsigned long long)g_bake_delta_exact_unique);
+}
 static void dm_bake_run(void) {
     if (!atomic_load(&g_bake_armed)) {
         MLOG("[ds-census] DM_BAKE=0 explicit dev toggle: hard gate bypassed, "
@@ -1395,7 +1595,38 @@ static void dm_bake_run(void) {
     dm_bake_ram("after-shaders", 0);
 
     // Phase 2: recorded exact stage-less/TF pipelines, direct (never
-    // archive) and enqueued resident like warm rows.
+    // archive) and enqueued resident like warm rows. Frozen census:
+    // completed local rows verify/skipped-valid, only delta builds.
+    if (g_bake_frozen) {
+        NSMutableArray<NSString *> *delta_local = [NSMutableArray array];
+        g_bake_frozen_local_skipped = [NSMutableArray array];
+        for (NSString *line in exact_local) {
+            NSString *normed = dm_bake_normed_row(line);
+            if (!g_bake_frozen_snapshot ||
+                [g_bake_frozen_local_rows containsObject:normed])
+                [g_bake_frozen_local_skipped addObject:normed];
+            else [delta_local addObject:line];
+        }
+        g_bake_delta_local_rows = [NSMutableArray array];
+        for (NSString *line in delta_local)
+            [g_bake_delta_local_rows addObject:dm_bake_normed_row(line)];
+        g_bake_delta_exact_unique += delta_local.count;
+        g_bake_frozen_exact_skipped += g_bake_frozen_local_skipped.count;
+        atomic_fetch_add(&g_prepare_done,
+            (uint32_t)g_bake_frozen_local_skipped.count);
+        atomic_fetch_add(&g_prepare_skipped,
+            (uint32_t)g_bake_frozen_local_skipped.count);
+        MLOG("[bake] frozen census exact-local verify: frozen_skipped_valid=%lu "
+             "truly_new=%lu snapshot=%d",
+             (unsigned long)g_bake_frozen_local_skipped.count,
+             (unsigned long)delta_local.count, g_bake_frozen_snapshot);
+        exact_local = delta_local;
+    } else {
+        g_bake_frozen_local_skipped = [NSMutableArray array];
+        g_bake_delta_local_rows = [NSMutableArray array];
+        for (NSString *line in exact_local)
+            [g_bake_delta_local_rows addObject:dm_bake_normed_row(line)];
+    }
     if (exact_local.count) {
         g_pso_quiet = 1;
         NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
@@ -1504,7 +1735,8 @@ static void dm_bake_run(void) {
              "(v19 seed staged: 789 real pairs converted legacy, samples=1 only)",
              (unsigned long)recorded.count, (unsigned long)recorded_user,
              (unsigned long)seed_rows, (unsigned long)exact_local.count);
-        dm_bake_synthetic_fill(ctxp, recorded, workers);
+        if (g_bake_frozen) dm_bake_frozen_fill_verify(ctxp);
+        else dm_bake_synthetic_fill(ctxp, recorded, workers);
     }
     // HARD GATE exact pipelines: every recorded unique row must build
     // resident (archive or direct; archive poison never fakes or
@@ -1581,18 +1813,23 @@ static void dm_bake_run(void) {
              (unsigned long long)files_ms, (unsigned long)var_libs,
              (unsigned long)var_jsons, (unsigned long)var_eu,
              (unsigned long)var_ed, (unsigned long)var_ep);
-        MLOG("[ds-census] class=exact_pipelines total_unique=%llu built_resident_ok=%u skipped_valid=0 failed=%u ms=%llu archive=%u direct=%u quarantined=%u resident_claimed=%u g_pso=%u",
+        MLOG("[ds-census] class=exact_pipelines total_unique=%llu built_resident_ok=%u skipped_valid=%llu failed=%u ms=%llu archive=%u direct=%u quarantined=%u resident_claimed=%u g_pso=%u frozen=%d truly_new=%llu",
              (unsigned long long)g_bake_recorded_unique,
-             atomic_load(&g_bake_exact_ok), atomic_load(&g_bake_exact_fail),
+             atomic_load(&g_bake_exact_ok),
+             (unsigned long long)g_bake_frozen_exact_skipped,
+             atomic_load(&g_bake_exact_fail),
              (unsigned long long)((bp_now() - g_warm_t0) / 1000000ull),
              atomic_load(&g_bake_exact_archive), atomic_load(&g_bake_exact_direct),
-             atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident), g_pso.n);
+             atomic_load(&g_bake_exact_quar), atomic_load(&g_bake_exact_resident), g_pso.n,
+             g_bake_frozen, (unsigned long long)g_bake_delta_exact_unique);
         MLOG("[ds-census] class=canonical_pipelines total=0 built=0 skipped=0 failed=0 ms=0 (dropped: 0/236 matched exact draws, archive poison; exact+fill replace it)");
         MLOG("[ds-census] class=fill_pipelines total=%u built_resident=%u skipped_valid=%u failed_speculative_invalid=%u footprint_stopped=%u ms=%llu (seed+recorded pairs x observed templates uncapped; speculative invalid combos attempted+counted, footprint-stopped retry next launch)",
              atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
                  atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped),
              atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_skip),
-             atomic_load(&ctxp->syn_fail), atomic_load(&ctxp->syn_stopped),
+             g_bake_frozen ? (uint32_t)g_bake_frozen_fill_failed
+                           : atomic_load(&ctxp->syn_fail),
+             atomic_load(&ctxp->syn_stopped),
              (unsigned long long)g_bake_fill_ms);
         MLOG("[ds-census] class=archive total=%llu built_added=%llu saved=%llu skipped_bypassed=%llu failed_write=%d loaded=%d hits=%llu misses=%llu ms=%llu (second layer only: archive failure never fakes complete and never blocks resident-direct completion)",
              (unsigned long long)acs.added, (unsigned long long)acs.added,
@@ -1606,12 +1843,25 @@ static void dm_bake_run(void) {
         atomic_store(&g_bake_census_complete, complete);
         NSString *marker = dm_bake_sibling_path(@"dm_bake_complete.tsv");
         if (complete && marker) {
+            uint64_t marker_exact = g_bake_frozen
+                ? g_bake_frozen_exact + g_bake_delta_exact_unique
+                : g_bake_recorded_unique;
+            uint64_t marker_fill = g_bake_frozen ? g_bake_frozen_fill
+                : atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
+                  atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped);
+            uint64_t marker_fill_built = g_bake_frozen ? 0
+                : atomic_load(&ctxp->syn_ok);
+            uint64_t marker_fill_skipped = g_bake_frozen ? g_bake_frozen_fill
+                : atomic_load(&ctxp->syn_skip);
+            uint64_t marker_fill_failed = g_bake_frozen
+                ? g_bake_frozen_fill_failed : atomic_load(&ctxp->syn_fail);
             NSString *body = [NSString stringWithFormat:
                 @"# dm_bake complete identity=%@ chain=%s\n"
                 @"textures\t%llu\t%llu\t%llu\t0\t%llu\n"
                 @"shaders\t%u\t%u\t%u\t0\t%llu\n"
-                @"exact_pipelines\t%llu\t%u\t0\t0\t%llu\n"
-                @"fill_pipelines\t%u\t%u\t%u\t%u\t%llu\n"
+                @"exact_pipelines\t%llu\t%u\t%llu\t0\t%llu\n"
+                @"fill_pipelines\t%llu\t%llu\t%llu\t%llu\t%llu\n"
+                @"gate_total\t%u\n"
                 @"gate_ms\t%llu\n",
                 identity, DMSH_CHAIN,
                 (unsigned long long)atomic_load(&g_tpf.gate_unique),
@@ -1620,19 +1870,56 @@ static void dm_bake_run(void) {
                 (unsigned long long)atomic_load(&g_tpf.gate_ms),
                 sh_total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_skip),
                 (unsigned long long)shaders_ms,
-                (unsigned long long)g_bake_recorded_unique,
+                (unsigned long long)marker_exact,
                 atomic_load(&g_bake_exact_ok),
+                (unsigned long long)g_bake_frozen_exact_skipped,
                 (unsigned long long)((bp_now() - g_warm_t0) / 1000000ull),
-                atomic_load(&ctxp->syn_ok) + atomic_load(&ctxp->syn_skip) +
-                    atomic_load(&ctxp->syn_fail) + atomic_load(&ctxp->syn_stopped),
-                atomic_load(&ctxp->syn_ok), atomic_load(&ctxp->syn_skip),
-                atomic_load(&ctxp->syn_fail), (unsigned long long)g_bake_fill_ms,
+                (unsigned long long)marker_fill,
+                (unsigned long long)marker_fill_built,
+                (unsigned long long)marker_fill_skipped,
+                (unsigned long long)marker_fill_failed,
+                (unsigned long long)g_bake_fill_ms,
+                atomic_load(&g_prepare_total),
                 (unsigned long long)gate_ms];
             NSString *tmp = [marker stringByAppendingString:@".tmp"];
             if ([body writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil] &&
                 rename(tmp.fileSystemRepresentation, marker.fileSystemRepresentation) == 0)
                 MLOG("[ds-census] done marker written %s (only on 100%% required census)", marker.UTF8String);
             else MLOG("[RED] [ds-census] done marker write failed %s", marker.UTF8String);
+            NSString *snap = dm_bake_sibling_path(@"dm_bake_frozen_rows.tsv");
+            if (snap) {
+                NSMutableString *rows = [NSMutableString stringWithFormat:
+                    @"# identity\t%@\n# frozen census rows warm=%lu local=%lu exact=%llu fill=%llu\n",
+                    identity,
+                    (unsigned long)((g_bake_frozen_warm_skipped.count ?: 0) +
+                                    (g_bake_delta_warm_rows.count ?: 0)),
+                    (unsigned long)((g_bake_frozen_local_skipped.count ?: 0) +
+                                    (g_bake_delta_local_rows.count ?: 0)),
+                    (unsigned long long)marker_exact,
+                    (unsigned long long)marker_fill];
+                for (NSString *line in g_bake_frozen_warm_skipped ?: @[])
+                    [rows appendFormat:@"W\t%@\n", line];
+                for (NSString *line in g_bake_delta_warm_rows ?: @[])
+                    [rows appendFormat:@"W\t%@\n", dm_bake_normed_row(line)];
+                for (NSString *line in g_bake_frozen_local_skipped ?: @[])
+                    [rows appendFormat:@"L\t%@\n", line];
+                for (NSString *line in g_bake_delta_local_rows ?: @[])
+                    [rows appendFormat:@"L\t%@\n", dm_bake_normed_row(line)];
+                NSString *stmp = [snap stringByAppendingString:@".tmp"];
+                if ([rows writeToFile:stmp atomically:NO
+                        encoding:NSUTF8StringEncoding error:nil] &&
+                    rename(stmp.fileSystemRepresentation,
+                           snap.fileSystemRepresentation) == 0)
+                    MLOG("[bake] frozen census snapshot written %s warm=%lu local=%lu "
+                         "(next update verifying/skipped-valid, only truly new builds)",
+                         snap.UTF8String,
+                         (unsigned long)((g_bake_frozen_warm_skipped.count ?: 0) +
+                                         (g_bake_delta_warm_rows.count ?: 0)),
+                         (unsigned long)((g_bake_frozen_local_skipped.count ?: 0) +
+                                         (g_bake_delta_local_rows.count ?: 0)));
+                else MLOG("[RED] [bake] frozen census snapshot write failed %s",
+                          snap.UTF8String);
+            }
         } else if (marker) {
             unlink(marker.fileSystemRepresentation);
             MLOG("[RED] [ds-census] gate NOT complete: done marker removed, guest must stay held");
