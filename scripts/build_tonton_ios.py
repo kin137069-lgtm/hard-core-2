@@ -691,13 +691,65 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-resume overlay=21 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v22 overlay=22 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
                     '            UIDevice.currentDevice.systemVersion.UTF8String,\n'
                     '            UIDevice.currentDevice.model.UTF8String);\n'
                     '    fflush(stderr);')
+
+            # ---- overlay v22: safe TBDR split subset + pipeline LRU ----
+            # Device proof (overlay21): gate complete, runtime_new=0,
+            # attachment load/store 100-179MB/frame, thermal 2, resident
+            # exact 26,444 + fill, footprint 1,812MB. Full TBDR set stays
+            # OFF (bindless readers missed -> black risk). Safe subset
+            # only, DM_DS_TBDR_SAFE=0 restores exact old behaviour:
+            # full-cover load elision, on-demand depth/stencil attach,
+            # unwritten-store DontCare with bindless/image guard.
+            # Store lookahead/XV/same-target/hoist/fuse/zskip stay off.
+            replace(legacy_renderer,
+                    'int dm_nvn_ruler_truth(void) { tbdr_on(); return g_ruler_truth; }',
+                    'int dm_nvn_ruler_truth(void) { tbdr_on(); return g_ruler_truth; }\n'
+                    '_Atomic uint64_t g_ds_safe_cov_n, g_ds_safe_ds_n, g_ds_safe_udc_n;\n'
+                    'static int ds_safe_tbdr_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_DS_TBDR_SAFE"); v = !(e && !strcmp(e, "0")); MLOG("[ds-gpu] safe-tbdr subset=%d (load-elision+ds-attach+unwritten-dc only; full TBDR off, bindless-safe; DM_DS_TBDR_SAFE=0 opt-out)", v); } return v && !tbdr_on(); }')
+            replace(legacy_renderer,
+                    'int cov = tbdr_on() && !R.clear_c[i] && (g_fd_dw || g_fd_di) && fz_load_covers(i, pd.colorAttachments[i].texture, pd.colorAttachments[i].level);',
+                    'int cov = (tbdr_on() || ds_safe_tbdr_on()) && !R.clear_c[i] && (g_fd_dw || g_fd_di) && fz_load_covers(i, pd.colorAttachments[i].texture, pd.colorAttachments[i].level); if (cov && !tbdr_on()) atomic_fetch_add(&g_ds_safe_cov_n, 1);')
+            replace(legacy_renderer,
+                    'int need = g_enc || !tbdr_on() ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0;',
+                    'int need = g_enc || !(tbdr_on() || ds_safe_tbdr_on()) ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0; if (mode && !tbdr_on()) atomic_fetch_add(&g_ds_safe_ds_n, 1);')
+            # udc wrote tracking under safe subset; zskip stays TBDR-only;
+            # any bindless/image binding marks all attachments wrote.
+            replace(legacy_renderer,
+                    '    if (!tbdr_on()) {   // without the TBDR set only the duplicate-slot report below is live',
+                    '    if (!tbdr_on() && !ds_safe_tbdr_on()) {   // without the TBDR set only the duplicate-slot report below is live')
+            replace(legacy_renderer,
+                    '    if (R.has_rt) for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { zskip_del(R.rt.color[i]->serial); g_zskip_cand_ok[i] = 0; }',
+                    '    if (tbdr_on() && R.has_rt) for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { zskip_del(R.rt.color[i]->serial); g_zskip_cand_ok[i] = 0; }')
+            replace(legacy_renderer,
+                    '    if (pr) for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue; for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG) { zskip_clear(); break; } }',
+                    '    if (tbdr_on() && pr) for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue; for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG) { zskip_clear(); break; } }')
+            replace(legacy_renderer,
+                    '        for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG && sh->rf.b[i].rw) { image_write = 1; break; }',
+                    '        for (int i = 0; i < sh->rf.nb; i++) { int kd = sh->rf.b[i].kind; if ((kd == NVN_RB_IMG && sh->rf.b[i].rw) || kd == NVN_RB_TEXU || kd == NVN_RB_IMGA || kd == NVN_RB_SAMPU || kd == NVN_RB_SBUFU) { image_write = 1; break; } }   // v22 bindless guard: unprovable write -> all wrote')
+            # sd_finish plain branch: safe unwritten DontCare beside prim_dc
+            replace(legacy_renderer,
+                    '            int prim_dc = t->primemu && t->imgw && !t->wrote;   // image-only prim-emu: tile store would clobber image\n'
+                    '            if (t->primemu) dm_ds_store_note(t->idx, t->depth, t->imgw, t->wrote, prim_dc);\n'
+                    '            MTLStoreAction sa = prim_dc ? MTLStoreActionDontCare : MTLStoreActionStore;',
+                    '            int prim_dc = t->primemu && t->imgw && !t->wrote;   // image-only prim-emu: tile store would clobber image\n'
+                    '            int safe_dc = ds_safe_tbdr_on() && udc_on() && t->load && !t->wrote && !t->imgw; if (safe_dc) atomic_fetch_add(&g_ds_safe_udc_n, 1);\n'
+                    '            if (t->primemu) dm_ds_store_note(t->idx, t->depth, t->imgw, t->wrote, prim_dc);\n'
+                    '            MTLStoreAction sa = (prim_dc || safe_dc) ? MTLStoreActionDontCare : MTLStoreActionStore;')
+            # pipeline LRU touch on cache hit (dm_bake.inc defines it)
+            replace(legacy_renderer,
+                    'static void dm_bake_suspend_flush(void);',
+                    'static void dm_bake_suspend_flush(void);\nstatic void dm_pso_touch(const void *k);')
+            replace(legacy_renderer,
+                    '    __unsafe_unretained id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);\n    if (cached) return cached;\n    pso_pend_harvest();\n    cached = hm_get_id(&g_pso, &k);\n    if (cached) return cached;',
+                    '    __unsafe_unretained id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);\n    if (cached) { dm_pso_touch(&k); return cached; }\n    pso_pend_harvest();\n    cached = hm_get_id(&g_pso, &k);\n    if (cached) { dm_pso_touch(&k); return cached; }')
+
             # English pre-settings: every user-facing Chinese string in
             # the classic iOS front end, string by string. The launcher
             # dictionary values become their English keys (70 entries);

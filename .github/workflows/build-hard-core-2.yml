@@ -66,7 +66,7 @@ jobs:
       - name: build slim IPA
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          printf 'DM_PRESENT_HZ=60\nDM_DS_FPS=60\nDM_DS_TOUCH=1\nDM_DS_LOG=1\nDM_DS_CAM_SENS=1.8\nDM_DS_CAM_K=1800\nDM_DS_PRIM=1\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          printf 'DM_PRESENT_HZ=60\nDM_DS_FPS=60\nDM_DS_TOUCH=1\nDM_DS_LOG=1\nDM_DS_CAM_SENS=1.8\nDM_DS_CAM_K=1800\nDM_DS_PRIM=1\nDM_DS_TBDR_SAFE=1\nDM_DS_PSO_CAP=6144\n' >> "$RUNNER_TEMP/inputs/env.txt"
           cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
@@ -78,13 +78,13 @@ jobs:
           DM_LEGACY_MSL_CACHE="$RUNNER_TEMP/work/mac" \
           DM_ICON="$RUNNER_TEMP/inputs/icon.png" DM_ENV_FILE="$RUNNER_TEMP/inputs/env.txt" \
           DM_SHOW_FPS=1 \
-          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-resume.ipa" \
+          bash tools/build_ipa.sh "$RUNNER_TEMP/out/hard-core-2-v22.ipa" \
             > "$RUNNER_TEMP/build_ipa.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build_ipa.log"; exit 1; }
           tail -30 "$RUNNER_TEMP/build_ipa.log"
           ls -la "$RUNNER_TEMP/out"
       - name: verify controls build (metallibs, controls/English/log strings, no romfs)
         run: |
-          python3 - "$RUNNER_TEMP/out/hard-core-2-resume.ipa" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/out/hard-core-2-v22.ipa" <<'PYEOF'
           import sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = z.namelist()
@@ -102,7 +102,7 @@ jobs:
                     b'ATK', b'ROLL', b'HEAVY', b'PARRY', b'LOCK', b'MENU',
                     b'EDIT', b'dm_controls_layout.tsv', b'[ds-tex]', b'dm_tex_cache',
                     b'tpf bake', b'dm_tpf_manifest.tsv', b'DM_DS_TPF_BAKE',
-                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'no-alpha alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'archive_verified_watermark', b'covered_seq', b'skipped-valid', b'uncapped', b'v19 seed staged', b'hard-core-2-resume', b'resume-legacy', b'invalid-state rejected pre-Metal', b'fill RAM cap', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
+                    b'SETTINGS', b'direct launch to game', b'pipeline fill', b'recorded dedupe pre-build', b'claim accounting', b'variant-function descriptor', b'fresh archive generation', b'quarantine identity=chain', b'no-alpha alpha-one', b'fmt_split', b'shader-variant census', b'DM_BAKE_FILL', b'[ds-census]', b'gate HOLD', b'dm_bake_complete.tsv', b'prebuilt metallibs in IPA', b'cam-drain', b'[ds-verify]', b'archive_verified', b'archive_verified_watermark', b'covered_seq', b'skipped-valid', b'uncapped', b'v19 seed staged', b'hard-core-2-v22', b'safe-tbdr subset', b'[ds-lru]', b'DM_DS_TBDR_SAFE', b'DM_DS_PSO_CAP', b'cold pipelines closed', b'resume-legacy', b'invalid-state rejected pre-Metal', b'fill RAM cap', b'Cloud saves', b'Reset to tested defaults', b'Memory available'):
               print(s, s in data)
               assert s in data, s
           # English pre-settings: no Chinese UI strings in the executable
@@ -123,8 +123,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: |
-          gh release create ipa-resume-v1 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 resume IPA" --notes "Private test IPA overlay v21: archive-verified watermark after each verified flush + suspend so mid-fill kill/background resumes trusting finished fill, progress built vs skipped-valid, legacy checkpoint progress preserved install-over, census 206297 uncapped fill, editor/controls/direct launch/SETTINGS English/AO prim-emu/black guarded, unified log, save. No romfs inside. No fix claim." 2>/dev/null || true
-          gh release upload ipa-resume-v1 "$RUNNER_TEMP/out/hard-core-2-resume.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
+          gh release create ipa-v22 --repo kin137069-lgtm/hard-core-2-data --title "hard core 2 v22 IPA" --notes "Private test IPA overlay v22: safe TBDR split subset only (load-elision+ds-attach+unwritten-dc, full TBDR off bindless-safe, DM_DS_TBDR_SAFE=0 opt-out), resident pipeline LRU cap 6144 closing cold pipelines, fill resident cap 4096, resume watermark/census/editor/controls/direct launch/SETTINGS English/AO prim-emu/black guarded, unified log, save. No romfs inside. No fix claim." 2>/dev/null || true
+          gh release upload ipa-v22 "$RUNNER_TEMP/out/hard-core-2-v22.ipa" --repo kin137069-lgtm/hard-core-2-data --clobber
           ls -la "$RUNNER_TEMP/out"
       - name: upload logs (public artifact, logs only)
         if: always()

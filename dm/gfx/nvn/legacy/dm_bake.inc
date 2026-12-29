@@ -1156,8 +1156,8 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                         // cap the archive (disk) serves it, object
                         // released here, no resident bleed.
                         static _Atomic uint32_t syn_resident;
-                        if (atomic_load(&syn_resident) < 16384 &&
-                            dm_bake_footprint() < (1100ull << 20)) {
+                        if (atomic_load(&syn_resident) < 4096 &&
+                            dm_bake_footprint() < (900ull << 20)) {
                             atomic_fetch_add(&syn_resident, 1);
                             WarmItem *wi = [WarmItem new];
                             wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
@@ -1166,7 +1166,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                         } else {
                             static _Atomic uint32_t syn_released;
                             if (atomic_fetch_add(&syn_released, 1) % 4096 == 0)
-                                MLOG("[bake] fill RAM cap: archive-only released=%u resident_cap=16384 footprint=%lluMB (disk archive serves, no resident bleed)",
+                                MLOG("[bake] fill RAM cap: archive-only released=%u resident_cap=4096 footprint=%lluMB (disk archive serves, no resident bleed)",
                                      atomic_load(&syn_released),
                                      (unsigned long long)(dm_bake_footprint() >> 20));
                         }
@@ -1677,3 +1677,67 @@ int dm_bake_gate_poll(uint32_t *total, uint32_t *done, uint32_t *failed, uint32_
     return s.state;
 }
 void dm_bake_gate_start(void) { mtl_prepare_start(); }
+
+// ---- overlay v22: resident pipeline LRU (close unused, 2GB budget) ----
+// Exact claim (26,444) + fill resident kept every pipeline resident for
+// the whole session: footprint peak 1,812MB, avail min 535MB on device.
+// Touch on pso_get hit; every 600 frames evict coldest (untouched =
+// last 0 first) down to DM_DS_PSO_CAP (default 6144, 0=off). Evicted
+// pipelines rebuild/record on next draw; log proves evictions vs
+// runtime_new compile cost. Texture residency is NOT evicted here:
+// bindless readers have no last-use tracking, removing residency could
+// fault/black; resident textures were only ~245MB.
+extern _Atomic uint64_t g_ds_safe_cov_n, g_ds_safe_ds_n, g_ds_safe_udc_n;
+static uint64_t g_ds_lru_evicted_total;
+typedef struct { uint64_t h, frame; } ds_lru_slot;
+static ds_lru_slot g_ds_lru[65536];
+static int ds_pso_cap(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_DS_PSO_CAP"); v = e ? atoi(e) : 6144; } return v; }
+typedef struct { uint64_t last; uint8_t key[256]; } ds_lru_cand;
+static int ds_lru_cmp(const void *a, const void *b) {
+    uint64_t x = ((const ds_lru_cand *)a)->last, y = ((const ds_lru_cand *)b)->last;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static void ds_pso_evict(uint64_t frame) {
+    int cap = ds_pso_cap();
+    MLOG("[ds-lru] frame=%llu resident_pso=%u cap=%d evicted_total=%llu safe_tbdr cov=%llu ds_attach=%llu udc_dc=%llu",
+         (unsigned long long)frame, g_pso.n, cap,
+         (unsigned long long)g_ds_lru_evicted_total,
+         (unsigned long long)atomic_load(&g_ds_safe_cov_n),
+         (unsigned long long)atomic_load(&g_ds_safe_ds_n),
+         (unsigned long long)atomic_load(&g_ds_safe_udc_n));
+    if (cap <= 0 || (int)g_pso.n <= cap || g_pso.klen > 256) return;
+    ds_lru_cand *cand = malloc(sizeof *cand * g_pso.n);
+    if (!cand) return;
+    uint32_t nc = 0;
+    for (uint32_t i = 0; i < g_pso.cap; i++) if (g_pso.vals[i]) {
+        const uint8_t *k = g_pso.keys + (size_t)i * g_pso.klen;
+        uint64_t h = nvn_hm_hash(k, g_pso.klen);
+        ds_lru_slot *s = &g_ds_lru[h & 65535];
+        uint64_t last = s->h == h ? s->frame : 0;
+        if (last && frame - last < 900) continue;   // hot: used in last ~15s
+        cand[nc].last = last;
+        memcpy(cand[nc].key, k, g_pso.klen);
+        nc++;
+    }
+    qsort(cand, nc, sizeof *cand, ds_lru_cmp);
+    uint32_t evicted = 0;
+    for (uint32_t i = 0; i < nc && (int)g_pso.n > cap; i++) {
+        hm_del_id(&g_pso, cand[i].key);
+        evicted++;
+    }
+    free(cand);
+    g_ds_lru_evicted_total += evicted;
+    MLOG("[ds-lru] evicted=%u resident_pso_after=%u cap=%d (cold pipelines closed, rebuild on next draw)",
+         evicted, g_pso.n, cap);
+}
+static void dm_pso_touch(const void *k) {
+    uint64_t frame = atomic_load(&g_cur_frame);
+    uint64_t h = nvn_hm_hash(k, g_pso.klen);
+    ds_lru_slot *s = &g_ds_lru[h & 65535];
+    if (s->h != h || s->frame != frame) { s->h = h; s->frame = frame; }
+    static uint64_t last_evict_frame;
+    if (frame && frame != last_evict_frame && frame % 600 == 0) {
+        last_evict_frame = frame;
+        ds_pso_evict(frame);
+    }
+}
