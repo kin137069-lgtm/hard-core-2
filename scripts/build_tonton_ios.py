@@ -248,7 +248,7 @@ def classic_engine(cache):
                     '    initialized = 1; cache_device = device;')
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
                     '    PCLOG("identity=%s loaded=%d disabled=%d", key.UTF8String, stats.loaded, stats.disabled);',
-                    '    PCLOG("identity=%s loaded=%d disabled=%d generation=%d file=%s size=%llu", key.UTF8String, stats.loaded, stats.disabled, cache_generation, cache_file.UTF8String, (unsigned long long)(attr ? [attr fileSize] : 0));')
+                    '    PCLOG("identity=%s loaded=%d disabled=%d generation=%d file=%s size=%llu stable archive identity", key.UTF8String, stats.loaded, stats.disabled, cache_generation, cache_file.UTF8String, (unsigned long long)(attr ? [attr fileSize] : 0));')
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
                     'void nvn_cache_flush_async(void) {',
                     'int nvn_cache_reset_generation(void) {   // v17 serialize poison: fresh generation, no permanent latch\n'
@@ -274,7 +274,7 @@ def classic_engine(cache):
             # shader_map; c1 guard table is not a descriptor input.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
                     '[@[@"shader_map.tsv", @"c1_full.tsv"] containsObject:name]',
-                    '[@[@"shader_map.tsv"] containsObject:name]   // v23 stable archive identity across updates')
+                    '[@[@"shader_map.tsv"] containsObject:name]')
             # v23 fresh generation must not destroy the previous saved
             # archive file when the new generation later serializes.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
