@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 24
+OVERLAY_VERSION = 25
 
 
 def say(message):
@@ -706,7 +706,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v24 overlay=24 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v25 overlay=25 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

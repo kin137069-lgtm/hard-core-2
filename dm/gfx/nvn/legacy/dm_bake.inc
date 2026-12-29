@@ -91,6 +91,19 @@
 // recording them as new user rows. Snapshot dm_bake_frozen_rows.tsv
 // preserves the frozen set install-over. Identity change rebuilds.
 //
+// v25 watcher logging ONLY (Hamza pics 31,736/255,404 +
+// 3,763/17,725, crashed while building; bazomba-style): [ds-watch]
+// identity components, frozen decision inputs/reason, per-worker
+// last item/class/state, heartbeat built/skipped/failed by class,
+// archive/RAM/thermal. No behaviour/code-path change: counters and
+// log lines only, guarded systems untouched. v23 log proved frozen
+// never engaged (marker 26d70c.. vs current 31a56e.., checkpoint
+// identity mismatch) and crash sig=6 std::out_of_range vector in
+// synthetic fill at progress 116,224 built=50,415 failed=65,809
+// skipped=0 footprint=1,090MB avail=1,257MB thermal=1 archive
+// loaded=0 hits=254 misses=53,326 added=4,046 saved=3,968; exact
+// item was not in the log, watcher names it next run.
+//
 // v24 legacy migration fix (Hamza: v23 build started from the start;
 // no v23 log had landed, newest Drive log was v22 02:18Z): v23
 // partitioned legacy rows by marker exact_pipelines, but that field
@@ -412,6 +425,18 @@ static NSString *dm_bake_identity_cached_get(void) {
         (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest(map_path ? [NSData dataWithContentsOfFile:map_path] : nil)];
     g_bake_identity_cached = dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
+    {   // [ds-watch] logging only: which identity input moved?
+        NSData *map_data = map_path ? [NSData dataWithContentsOfFile:map_path] : nil;
+        MLOG("[ds-watch] identity components depth_zero=%d chain=%s device=%s "
+             "registryID=%llu osbuild=%s shader_map=%s size=%lu digest=%s identity=%s",
+             atomic_load(&g_bake_depth_zero), DMSH_CHAIN,
+             g_dev.name.UTF8String ?: "unknown",
+             (unsigned long long)g_dev.registryID, osbuild,
+             map_path.lastPathComponent.UTF8String ?: "missing",
+             (unsigned long)map_data.length,
+             dm_bake_digest(map_data).UTF8String,
+             g_bake_identity_cached.UTF8String);
+    }
     return g_bake_identity_cached;
 }
 
@@ -461,6 +486,11 @@ static void dm_bake_frozen_load(NSString *identity) {
     NSString *marker = marker_path ? [NSString stringWithContentsOfFile:marker_path
         encoding:NSUTF8StringEncoding error:nil] : nil;
     if (!marker.length) {
+        MLOG("[ds-watch] frozen decision engage=0 reason=no-marker marker=%s "
+             "size=0 current_identity=%s thermal=%ld footprint=%lluMB",
+             marker_path.lastPathComponent.UTF8String ?: "missing",
+             identity.UTF8String, (long)NSProcessInfo.processInfo.thermalState,
+             (unsigned long long)(dm_bake_footprint() >> 20));
         MLOG("[bake] frozen census none: no completed marker, census builds/resumes normally");
         return;
     }
@@ -492,6 +522,26 @@ static void dm_bake_frozen_load(NSString *identity) {
     int checkpoint_ok = checkpoint_head &&
         [checkpoint_head isEqualToString:[@"# identity\t" stringByAppendingString:identity]];
     if (!identity_ok || !checkpoint_ok || !g_bake_frozen_fill) {
+        NSString *wsnap_path = dm_bake_sibling_path(@"dm_bake_frozen_rows.tsv");
+        NSString *wsnap = wsnap_path ? [NSString stringWithContentsOfFile:wsnap_path
+            encoding:NSUTF8StringEncoding error:nil] : nil;
+        MLOG("[ds-watch] frozen decision engage=0 reason=%s marker_identity=%s "
+             "checkpoint_head=%s checkpoint_ok=%d snapshot_size=%lu snapshot_head=%s "
+             "textures=%llu shaders=%llu exact=%llu fill=%llu gate_total=%llu "
+             "current_identity=%s thermal=%ld footprint=%lluMB",
+             !identity_ok ? "marker-identity-mismatch" :
+                 !checkpoint_ok ? "checkpoint-identity-mismatch" : "fill-zero",
+             marker_identity.UTF8String ?: "-",
+             checkpoint_head.UTF8String ?: "-", checkpoint_ok,
+             (unsigned long)wsnap.length,
+             [wsnap componentsSeparatedByString:@"\n"].firstObject.UTF8String ?: "-",
+             (unsigned long long)g_bake_frozen_textures,
+             (unsigned long long)g_bake_frozen_shaders,
+             (unsigned long long)g_bake_frozen_exact,
+             (unsigned long long)g_bake_frozen_fill,
+             (unsigned long long)g_bake_frozen_gate_total,
+             identity.UTF8String, (long)NSProcessInfo.processInfo.thermalState,
+             (unsigned long long)(dm_bake_footprint() >> 20));
         MLOG("[bake] frozen census invalidated: marker_identity=%s checkpoint_identity_ok=%d "
              "fill=%llu current_identity=%s (identity change rebuilds census)",
              marker_identity.UTF8String ?: "-", checkpoint_ok,
@@ -517,6 +567,18 @@ static void dm_bake_frozen_load(NSString *identity) {
         }
     }
     g_bake_frozen = 1;
+    MLOG("[ds-watch] frozen decision engage=1 reason=identity-match "
+         "marker_identity=%s checkpoint_ok=%d snapshot=%d warm_rows=%lu "
+         "local_rows=%lu fill=%llu gate_total=%llu current_identity=%s "
+         "thermal=%ld footprint=%lluMB",
+         marker_identity.UTF8String ?: "-", checkpoint_ok,
+         g_bake_frozen_snapshot,
+         (unsigned long)g_bake_frozen_warm_rows.count,
+         (unsigned long)g_bake_frozen_local_rows.count,
+         (unsigned long long)g_bake_frozen_fill,
+         (unsigned long long)g_bake_frozen_gate_total, identity.UTF8String,
+         (long)NSProcessInfo.processInfo.thermalState,
+         (unsigned long long)(dm_bake_footprint() >> 20));
     MLOG("[bake] frozen census verify identity=%s textures=%llu shaders=%llu "
          "exact=%llu fill=%llu gate_total=%llu snapshot=%d warm_rows=%lu local_rows=%lu "
          "(completed census never rebuilds on update; verifying/skipped-valid, "
@@ -980,6 +1042,89 @@ typedef struct {
     uint64_t t0;
 } dm_bake_ctx;
 static dm_bake_ctx *g_bake_ctx;
+// [ds-watch] logging only: per-worker last item/state + heartbeat.
+typedef struct {
+    int state, result, topology, samples, a2c;
+    uint64_t index, started_ms, finished_ms;
+    uint32_t blend_en, dfmt, sfmt, cfmt0;
+    char item[40], hex[28], vs[24], fs[24], why[48];
+} ds_watch_slot;
+static ds_watch_slot g_ds_watch[8], g_ds_watch_last_start, g_ds_watch_last_finish;
+static pthread_mutex_t g_ds_watch_mu = PTHREAD_MUTEX_INITIALIZER;
+static const char *ds_watch_state(int st) {
+    static const char *names[] = {"idle","start","skip-check","validate",
+        "shader-load","wait-build","building","finished"};
+    return names[st >= 0 && st < 8 ? st : 0];
+}
+static void ds_watch_set(int worker, int state, uint64_t index,
+                         NSString *item, NSString *hex, const pso_skey *sk,
+                         NSString *vkey, NSString *fkey, int result,
+                         NSString *why) {
+    pthread_mutex_lock(&g_ds_watch_mu);
+    ds_watch_slot *slot = &g_ds_watch[worker & 7];
+    slot->state = state; slot->index = index; slot->result = result;
+    if (state == 1) slot->started_ms = bp_now() / 1000000ull;
+    if (state == 7) slot->finished_ms = bp_now() / 1000000ull;
+    if (item) snprintf(slot->item, sizeof slot->item, "%s", item.UTF8String);
+    if (hex) snprintf(slot->hex, sizeof slot->hex, "%.24s", hex.UTF8String);
+    if (vkey) snprintf(slot->vs, sizeof slot->vs, "%s", vkey.UTF8String);
+    if (fkey) snprintf(slot->fs, sizeof slot->fs, "%s", fkey.UTF8String);
+    if (why) snprintf(slot->why, sizeof slot->why, "%.47s", why.UTF8String);
+    if (sk) { slot->topology = sk->k.topology; slot->samples = sk->k.samples;
+        slot->a2c = sk->k.a2c; slot->blend_en = sk->k.blend_en;
+        slot->dfmt = sk->k.dfmt; slot->sfmt = sk->k.sfmt;
+        slot->cfmt0 = sk->k.cfmt[0]; }
+    if (state == 1 || state == 6) g_ds_watch_last_start = *slot;
+    if (state == 7) g_ds_watch_last_finish = *slot;
+    pthread_mutex_unlock(&g_ds_watch_mu);
+}
+static void ds_watch_heartbeat(dm_bake_ctx *c, uint32_t fin, const char *why) {
+    nvn_cache_status cs; nvn_cache_snapshot(&cs);
+    unsigned long long avail = 0;
+#if TARGET_OS_IPHONE
+    avail = (unsigned long long)(os_proc_available_memory() >> 20);
+#endif
+    char slots[1024]; size_t off = 0;
+    pthread_mutex_lock(&g_ds_watch_mu);
+    for (int w = 0; w < 4; w++) {
+        ds_watch_slot *slot = &g_ds_watch[w];
+        off += snprintf(slots + off, sizeof slots - off,
+            " w%d=%s/%llu/%s/vs=%s/fs=%s/topo=%d/samp=%d/a2c=%d/blend=%#x/dfmt=%u/sfmt=%u/cfmt0=%u",
+            w, ds_watch_state(slot->state),
+            (unsigned long long)slot->index, slot->item[0] ? slot->item : "-",
+            slot->vs[0] ? slot->vs : "-", slot->fs[0] ? slot->fs : "-",
+            slot->topology, slot->samples, slot->a2c, slot->blend_en,
+            slot->dfmt, slot->sfmt, slot->cfmt0);
+        if (off >= sizeof slots - 1) break;
+    }
+    ds_watch_slot ls = g_ds_watch_last_start, lf = g_ds_watch_last_finish;
+    pthread_mutex_unlock(&g_ds_watch_mu);
+    MLOG("[ds-watch] heartbeat why=%s fin=%u prepare=%u/%u skipped=%u failed=%u "
+         "built=%u class syn_ok=%u syn_fail=%u syn_skip=%u syn_stopped=%u "
+         "ex_ok=%u ex_fail=%u sh_ok=%u sh_fail=%u sh_skip=%u frozen=%d "
+         "archive loaded=%d hits=%llu misses=%llu added=%llu saved=%llu "
+         "write_failed=%d disabled=%d footprint=%lluMB avail=%lluMB "
+         "gpu_alloc=%lluMB thermal=%ld last_start=%s/%llu/%s/vs=%s/fs=%s "
+         "last_finish=%llu/%s/result=%d/why=%s slots:%s",
+         why, fin, atomic_load(&g_prepare_done), atomic_load(&g_prepare_total),
+         atomic_load(&g_prepare_skipped), atomic_load(&g_prepare_failed),
+         atomic_load(&c->built), atomic_load(&c->syn_ok),
+         atomic_load(&c->syn_fail), atomic_load(&c->syn_skip),
+         atomic_load(&c->syn_stopped), atomic_load(&c->ex_ok),
+         atomic_load(&c->ex_fail), atomic_load(&c->sh_ok),
+         atomic_load(&c->sh_fail), atomic_load(&c->sh_skip), g_bake_frozen,
+         cs.loaded, (unsigned long long)cs.hits,
+         (unsigned long long)cs.misses, (unsigned long long)cs.added,
+         (unsigned long long)cs.saved, cs.write_failed, cs.disabled,
+         (unsigned long long)(dm_bake_footprint() >> 20), avail,
+         (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
+         (long)NSProcessInfo.processInfo.thermalState,
+         ds_watch_state(ls.state), (unsigned long long)ls.index,
+         ls.item[0] ? ls.item : "-", ls.vs[0] ? ls.vs : "-",
+         ls.fs[0] ? ls.fs : "-", (unsigned long long)lf.index,
+         lf.item[0] ? lf.item : "-", lf.result,
+         lf.why[0] ? lf.why : "-", slots);
+}
 // Append+fsync the archive-verified watermark covering every P: seq
 // finished so far. Called from dm_bake_archive_flush on verified
 // saves only (batch/fill-end/gate-end/suspend/runtime); no-op before
@@ -1083,7 +1228,9 @@ static void dm_bake_finish(dm_bake_ctx *c, NSString *item, int result, NSString 
         }
         pthread_mutex_unlock(&c->mu);
     }
+    ds_watch_set(7, 7, fin, item, nil, NULL, nil, nil, result, why);
     if (fin % 512 == 0) {
+        ds_watch_heartbeat(c, fin, synthetic ? "fill" : exact_local ? "exact-local" : "shader");
         MLOG("[bake] progress %u items (built=%u failed=%u skipped_valid=%u) %.1fs",
              fin, atomic_load(&c->built), atomic_load(&c->failed),
              atomic_load(&c->skipped), (bp_now() - c->t0) / 1e9);
@@ -1318,6 +1465,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                 @autoreleasepool {
                     NSString *hex = cand[i];
                     NSString *item = dm_bake_row_item(hex);
+                    ds_watch_set(w, 1, i, item, hex, NULL, nil, nil, -1, nil);
                     int recorded_item = dm_bake_checkpointed(ctxp, item);
                     if (recorded_item == 2 ||
                         (recorded_item == 1 && dm_bake_checkpoint_trusted(ctxp, item))) {
@@ -1331,8 +1479,10 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     }
                     pso_skey sk;
                     if (pso_skey_parse(hex.UTF8String, &sk)) {
+                        ds_watch_set(w, 7, i, item, hex, NULL, nil, nil, 1, @"synthetic parse");
                         dm_bake_finish(ctxp, item, 1, @"synthetic parse"); continue;
                     }
+                    ds_watch_set(w, 3, i, item, hex, &sk, nil, nil, -1, nil);
                     // v21 validate speculative crosses before Metal:
                     // alpha-to-coverage needs MSAA, blend bits need a
                     // colour attachment, topology/samples bounded.
@@ -1347,6 +1497,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     }
                     NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
                     NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
+                    ds_watch_set(w, 4, i, item, hex, &sk, vkey, fkey, -1, nil);
                     pthread_mutex_lock(&dict_mu);
                     NvShader *vs = warm_shader(dict, vkey, sk.vs_stage);
                     NvShader *fs = warm_shader(dict, fkey, sk.fs_stage);
@@ -1358,9 +1509,13 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
                     // v21 serialise synthetic builds: crash was inside
                     // Metal/archive with 3 workers queued on cache_mu.
                     static pthread_mutex_t syn_mu = PTHREAD_MUTEX_INITIALIZER;
+                    ds_watch_set(w, 5, i, item, hex, &sk, vkey, fkey, -1, nil);
                     pthread_mutex_lock(&syn_mu);
+                    ds_watch_set(w, 6, i, item, hex, &sk, vkey, fkey, -1, nil);
                     id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs, nil, 0,
                         vs->specialized || fs->specialized, &e, hex);
+                    ds_watch_set(w, 7, i, item, hex, &sk, vkey, fkey,
+                                 ps ? 0 : 1, e.localizedDescription);
                     pthread_mutex_unlock(&syn_mu);
                     if (ps) {
                         // v21 RAM cap: resident fill bounded; beyond
