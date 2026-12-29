@@ -89,8 +89,21 @@
 // re-enumeration, only truly new exact rows build, and the first
 // runtime record poll baselines resident gate pipelines instead of
 // recording them as new user rows. Snapshot dm_bake_frozen_rows.tsv
-// preserves the frozen set install-over; legacy marker migration
-// partitions by completed exact count/order. Identity change rebuilds.
+// preserves the frozen set install-over. Identity change rebuilds.
+//
+// v24 legacy migration fix (Hamza: v23 build started from the start;
+// no v23 log had landed, newest Drive log was v22 02:18Z): v23
+// partitioned legacy rows by marker exact_pipelines, but that field
+// is fill recorded_unique_normed (10,060), NOT warm unique rows
+// (11,693 completed; 16,020 after bulk feedback), so it rebuilt
+// ~6,045 already-completed/feedback exact rows as fake delta. A
+// completed marker+checkpoint identity now freezes ALL current
+// warm/local rows on legacy migration (delta=0; post-completion
+// recorded rows were already compiled at runtime or are resident
+// feedback), snapshots them, and removes the feedback excess from
+// the progress total using marker gate_total so verifying shows the
+// completed census total, not the expanded one. Only rows absent
+// from an existing snapshot are truly new delta and build.
 //
 // Archive reliability: exact archive-bound builds flush+verify every 8
 // archive adds (saved==added); a suspect is noted ONLY when `added`
@@ -256,11 +269,17 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
             if ([g_bake_frozen_warm_rows containsObject:line])
                 [g_bake_frozen_warm_skipped addObject:line];
             else [delta addObject:line];
-    } else {
-        // Legacy migration: seed+old user rows precede appended rows,
-        // so completed warm unique rows are the first exact-minus-local
-        // entries; the tail is the truly new delta. Snapshot below
-        // makes every later launch exact by row identity.
+    }
+    uint32_t progress_done = (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup);
+    if (!g_bake_frozen_snapshot) {
+        // v24 legacy migration: marker exact_pipelines is fill
+        // recorded_unique_normed, not warm unique rows, so v23's
+        // exact-minus-local partition rebuilt thousands of completed
+        // rows as fake delta. Completed marker+checkpoint identity
+        // freezes every current row; post-completion recorded rows
+        // already compiled at runtime or are resident feedback.
+        // Snapshot written at gate end makes later delta exact.
+        for (NSString *line in out) [g_bake_frozen_warm_skipped addObject:line];
         NSUInteger local_now = 0;
         NSString *ltxt = [NSString stringWithContentsOfFile:
             dm_bake_sibling_path(@"dm_bake_exact_local.tsv")
@@ -272,28 +291,45 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
             if (([line hasPrefix:@"R\t"] || [line hasPrefix:@"T\t"]) &&
                 ![lseen containsObject:line]) { [lseen addObject:line]; local_now++; }
         }
-        NSUInteger frozen_warm = g_bake_frozen_exact > local_now
-            ? (NSUInteger)(g_bake_frozen_exact - local_now) : 0;
-        if (frozen_warm > out.count) frozen_warm = out.count;
-        NSUInteger i = 0;
-        for (NSString *line in out) {
-            if (i++ < frozen_warm) [g_bake_frozen_warm_skipped addObject:line];
-            else [delta addObject:line];
+        uint64_t rows_in_total = (uint64_t)out.count + r_dup;
+        uint64_t completed_warm = 0;
+        if (g_bake_frozen_gate_total > g_bake_frozen_textures +
+                g_bake_frozen_shaders + g_bake_frozen_fill + local_now)
+            completed_warm = g_bake_frozen_gate_total - g_bake_frozen_textures -
+                g_bake_frozen_shaders - g_bake_frozen_fill - local_now;
+        if (completed_warm && completed_warm < rows_in_total) {
+            uint64_t excess = rows_in_total - completed_warm;
+            atomic_fetch_sub(&g_prepare_total, (uint32_t)excess);
+            progress_done = (uint32_t)completed_warm;
+            MLOG("[bake] frozen census legacy migration v24: marker_exact=%llu "
+                 "is fill recorded_unique not warm rows; all %lu warm rows "
+                 "frozen skipped-valid delta=0 feedback_excess=%llu removed "
+                 "from progress total completed_gate_total=%llu "
+                 "(completed census never rebuilds; snapshot next launch)",
+                 (unsigned long long)g_bake_frozen_exact,
+                 (unsigned long)out.count, (unsigned long long)excess,
+                 (unsigned long long)g_bake_frozen_gate_total);
+        } else {
+            progress_done = (uint32_t)rows_in_total;
+            MLOG("[bake] frozen census legacy migration v24: all %lu warm rows "
+                 "frozen skipped-valid delta=0 gate_total=%llu rows_in=%llu "
+                 "(completed census never rebuilds; snapshot next launch)",
+                 (unsigned long)out.count,
+                 (unsigned long long)g_bake_frozen_gate_total,
+                 (unsigned long long)rows_in_total);
         }
     }
     g_bake_delta_warm_rows = [delta.array mutableCopy];
     g_bake_delta_exact_unique += delta.count;
     g_bake_frozen_exact_skipped += g_bake_frozen_warm_skipped.count;
-    atomic_fetch_add(&g_prepare_done,
-        (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup));
-    atomic_fetch_add(&g_prepare_skipped,
-        (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup));
+    atomic_fetch_add(&g_prepare_done, progress_done);
+    atomic_fetch_add(&g_prepare_skipped, progress_done);
     MLOG("[bake] frozen census exact verify: frozen_skipped_valid=%lu truly_new=%lu "
-         "duplicates_skipped=%lu snapshot=%d (completed exact rows never rebuild; "
-         "only truly new exact rows build resident)",
+         "duplicates_skipped=%lu snapshot=%d progress_done=%u "
+         "(completed exact rows never rebuild; only truly new exact rows build resident)",
          (unsigned long)g_bake_frozen_warm_skipped.count,
          (unsigned long)delta.count, (unsigned long)r_dup,
-         g_bake_frozen_snapshot);
+         g_bake_frozen_snapshot, progress_done);
     return delta;
 }
 static _Atomic uint32_t g_bake_exact_resident;
