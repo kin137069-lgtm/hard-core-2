@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 28
+OVERLAY_VERSION = 29
 
 
 def say(message):
@@ -206,7 +206,6 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     '    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }\n}',
                     '    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }\n'
-                    '    k->atest = atest_key(fs, cfmt, lmap ? g_pso_lmap : NULL);   // v28 alpha test key (pinned modern pso_key_fill)\n'
                     '    pso_key_norm(k, lmap);   // v17 ROOT: live keys must hash the normed bytes recorded rows replay\n}')
             # Variant-function descriptors never archive-capture in
             # pso_build either (runtime path): fn_u/dual/fn_p/nonpoint/
@@ -406,6 +405,9 @@ def classic_engine(cache):
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
                     'static void dm_ds_log_frame(uint64_t); static void dm_ds_log_stat(unsigned long long, unsigned long long);\n'
                     'static void dm_ds_black_note(const char *, const char *); static void dm_ds_cond_note(int, int);\n'
+                    'static void dm_ds_watch_pass(unsigned, unsigned, const uint32_t *, uint32_t, uint32_t, uint32_t, int, int, int, uint64_t);\n'
+                    'static void dm_ds_watch_pso(int, int, int, int, uint64_t, uint64_t, const char *, const char *, unsigned, unsigned, unsigned);\n'
+                    'static void dm_ds_watch_alpha_ref(float); static void dm_ds_watch_alpha_miss(unsigned, const char *);\n'
                     'static uint64_t ds_cond_skip, ds_cond_draw;\n'
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); dm_ds_log_frame(f); }')
             replace(legacy_renderer,
@@ -425,14 +427,37 @@ def classic_engine(cache):
                     '                    g_rc_skip = would_skip && !rc_always_draw();\n'
                     '                    dm_ds_cond_note(would_skip, known);\n'
                     '                    PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass,')
+            # v29 watcher only: pass signature/dims, sync-vs-predictive
+            # compile miss, delivered alpha state (never applied).
+            replace(legacy_renderer,
+                    '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;',
+                    '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;\n'
+                    '    dm_ds_watch_pass(g_pass.tw, g_pass.th, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, clear_only, natt, nload, g_bw_load + g_bw_store);   // v29 watcher, counters only')
+            replace(legacy_renderer,
+                    '    ps = g_pso_lmap || ms_fn || min_fn ? nil : pso_pend_take(&k);\n    if (ps) g_pp_taken++;',
+                    '    uint64_t ds_kicked0 = g_pp_kicked; int ds_taken = 0;\n'
+                    '    ps = g_pso_lmap || ms_fn || min_fn ? nil : pso_pend_take(&k);\n'
+                    '    if (ps) { g_pp_taken++; ds_taken = 1; }')
+            replace(legacy_renderer,
+                    '    g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;\n    if (!ps) { MLOG("[RED] Render pipeline failed',
+                    '    g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;\n'
+                    '    dm_ds_watch_pso(ds_taken, g_pso_lmap != NULL, ms_fn || min_fn || g_pso_fsfn != NULL, ps != nil, g_pp_kicked - ds_kicked0, bp_now() - bt, vs->key, fs ? fs->key : "-", g_pass.tw, g_pass.th, S.color.alpha_func);   // v29 watcher\n'
+                    '    dm_ds_watch_alpha_miss(S.color.alpha_func, fs ? fs->key : "-");   // delivered alpha, applied=0\n'
+                    '    if (!ps) { MLOG("[RED] Render pipeline failed')
+            replace(legacy_renderer,
+                    '        case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;',
+                    '        case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;\n'
+                    '        case OP_ALPHA_REF: dm_ds_watch_alpha_ref(((const p_alpha_ref *)a)->ref); break;   // v29 watcher only, never applied')
+            replace(legacy_renderer,
+                    '            case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_BLEND_COLOR: case OP_COPY_STRIDE:',
+                    '            case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_COPY_STRIDE:')
             # primitive-id emulation entry (main0_q via entry_p, dmsh_build below)
             replace(legacy_renderer,
                     '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u;',
-                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u, fn_p; _Atomic int prim_emu; id<MTLFunction> afn[3]; int afn_state, has_alpha;')
+                    '@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u, fn_p; _Atomic int prim_emu;')
             replace(legacy_renderer,
                     '        if (j[@"entry_u"]) {',
                     '        if (j[@"entry_p"]) o->fn_p = [lib newFunctionWithName:j[@"entry_p"]];\n'
-                    '        if (stage == 1) o->has_alpha = [j[@"alpha"] isKindOfClass:[NSDictionary class]];\n'
                     '        if (j[@"entry_u"]) {')
             replace(legacy_renderer,
                     'static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged, int specialized, NSError **error) {',
@@ -443,8 +468,7 @@ def classic_engine(cache):
             # rebuild the same descriptor with main0_q (fn_p).
             replace(legacy_renderer,
                     '    if (!ps) MLOG("[RED] Pipeline descriptor rejected',
-                    '    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && (d.fragmentFunction == fs->fn || (fs->afn[0] && d.fragmentFunction == fs->afn[0])) && [why containsString:@"primitive_id"]) {\n'
-                    '        if (k->atest) atomic_fetch_add(&dm_alpha_prim_conflict, 1);   // main0_q has no _ba entry: AO retry drops alpha test, counted\n'
+                    '    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && d.fragmentFunction == fs->fn && [why containsString:@"primitive_id"]) {\n'
                     '        d.fragmentFunction = fs->fn_p;   // main0_q: layer = dm_prim [[buffer(28)]]\n'
                     '        NSError *retry = nil;\n'
                     '        ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&retry];   // v17 prim-emu variant: direct, never archive\n'
@@ -723,7 +747,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v28 overlay=28 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v29 overlay=29 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
@@ -731,99 +755,11 @@ def classic_engine(cache):
                     '            UIDevice.currentDevice.model.UTF8String);\n'
                     '    fflush(stderr);')
 
-            # ---- overlay v28: alpha test port (dotted/wire texture class) ----
-            # v26 proof: cache 100% miss 0, BC1 first 330 all 0x42 RGBA
-            # punch-through, legacy renderer had no alpha_func handling and
-            # OP_ALPHA_REF was dropped, so alpha-tested foliage/decal quads
-            # drew solid (checker dots/wire boxes). Port pinned modern
-            # atest/at_fn/at_bind: _ba metallibs already ship, pso_key.atest
-            # already exists, seed rows preserve it. DM_DS_ALPHA=0 = v27.
-            # Do NOT alpha-one 0x42. Guard prim/black: buffer30 vs prim28,
-            # prim retry accepts afn[0] and counts alpha conflict, load
-            # elision excluded under atest, slice variant excluded (buffer30).
-            replace(legacy_renderer,
-                    '    float blend_color[4]; int64_t copy_stride, copy_img_stride;',
-                    '    float blend_color[4], alpha_ref; int64_t copy_stride, copy_img_stride;   // v28 alpha_ref: OP_ALPHA_REF for at_bind')
-            replace(legacy_renderer,
-                    'static id<MTLFunction> legacy_dual_function(NvShader *fs) {',
-                    'static inline int atest_on(void) { return dm_ds_alpha_on() && S.color.alpha_func && S.color.alpha_func != NVN_ALPHA_FUNC_ALWAYS; }\n'
-                    'static uint32_t atest_key(NvShader *fs, const uint32_t cfmt[8], const uint8_t *lmap) {\n'
-                    '    if (!fs || !atest_on()) return 0;\n'
-                    '    for (int i = 0; i < 8; i++) if (cfmt[i] && (lmap ? lmap[i] : i) == 0 && pf_int_kind((MTLPixelFormat)cfmt[i])) { atomic_fetch_add(&dm_alpha_int_cfmt, 1); return 0; }\n'
-                    '    if (!fs->has_alpha) { uint64_t n = atomic_fetch_add(&dm_alpha_no_alpha, 1); if (n < 8) MLOG("[ds-alpha] no alpha library fs=%s func=%u drawn without test", fs->key, S.color.alpha_func); return 0; }\n'
-                    '    if (fs->slice_variant) { atomic_fetch_add(&dm_alpha_slice, 1); return 0; }   // slice also binds fragment buffer 30\n'
-                    '    atomic_fetch_add(&dm_alpha_key_on, 1); return 1;\n'
-                    '}\n'
-                    'static os_unfair_lock g_at_lock = OS_UNFAIR_LOCK_INIT;\n'
-                    'static id<MTLFunction> at_fn(NvShader *fs, id<MTLFunction> base) {\n'
-                    '    int w = !base ? -1 : base == fs->fn ? 0 : base == fs->fn_u ? 1 : base == fs->fn_d ? 2 : -1;\n'
-                    '    if (w < 0 || !fs->has_alpha) return nil;\n'
-                    '    os_unfair_lock_lock(&g_at_lock);\n'
-                    '    if (!fs->afn_state) {\n'
-                    '        fs->afn_state = 2;\n'
-                    '        size_t kl = strlen(fs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_ba.metallib", g_msl_dir, (int)(kl > 2 ? kl - 2 : kl), fs->key];\n'
-                    '        NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); const char *why = lib ? NULL : "no library";\n'
-                    '        id<MTLFunction> own[3] = {fs->fn, fs->fn_u, fs->fn_d};\n'
-                    '        for (int i = 0; i < 3 && !why; i++) {\n'
-                    '            NSString *name = own[i] ? own[i].name : (i == 2 && fs->has_dual ? @"main0_d" : nil);\n'
-                    '            if (!name) continue;\n'
-                    '            id<MTLFunction> f = [lib newFunctionWithName:name];\n'
-                    '            if (f && f.functionConstantsDictionary.count) f = [lib newFunctionWithName:name constantValues:[MTLFunctionConstantValues new] error:&e];\n'
-                    '            if (!f) why = "no entry point";\n'
-                    '            else if (fs->rf.nb && [f newArgumentEncoderWithBufferIndex:fs->rf.abi].encodedLength != fs->arg_len) why = "its argument buffer differs from the base library";\n'
-                    '            else fs->afn[i] = f;\n'
-                    '        }\n'
-                    '        if (!why) { fs->afn_state = 1; atomic_fetch_add(&dm_alpha_load_ok, 1); static int n; if (++n <= 3 || !(n & (n - 1))) MLOG("[ds-alpha] alpha test library of %s loaded (%d shaders so far)", fs->key, n); }\n'
-                    '        else { atomic_fetch_add(&dm_alpha_load_fail, 1); static int n; if (n++ < 8) MLOG("[ds-alpha] alpha test library of %s not usable (%s%s%s): drawn without test", fs->key, why, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }\n'
-                    '    }\n'
-                    '    id<MTLFunction> f = fs->afn_state == 1 ? fs->afn[w] : nil;\n'
-                    '    os_unfair_lock_unlock(&g_at_lock);\n'
-                    '    return f;\n'
-                    '}\n'
-                    'static void at_bind(id<MTLCommandEncoder> en, NvShader *sh) {\n'
-                    '    uint32_t v[2] = {S.color.alpha_func, 0}; memcpy(&v[1], &S.alpha_ref, 4);\n'
-                    '    [(id<MTLRenderCommandEncoder>)en setFragmentBytes:v length:sizeof v atIndex:DMSH_ALPHA_BUFFER];\n'
-                    '    uint64_t n = atomic_fetch_add(&dm_alpha_binds, 1);\n'
-                    '    if (S.color.alpha_func < 8) atomic_fetch_add(&dm_alpha_func_hist[S.color.alpha_func], 1);\n'
-                    '    atomic_store(&dm_alpha_last_ref_bits, v[1]);\n'
-                    '    if (n < 8) MLOG("[ds-alpha] bind sample fs=%s func=%u ref=%.4f buffer=%d", sh->key, S.color.alpha_func, S.alpha_ref, DMSH_ALPHA_BUFFER);\n'
-                    '}\n'
-                    'static id<MTLFunction> legacy_dual_function(NvShader *fs) {')
-            replace(legacy_renderer,
-                    '    if (dual) { d.fragmentFunction = legacy_dual_function(fs); if (!d.fragmentFunction) return nil; }\n    d.rasterSampleCount',
-                    '    if (dual) { d.fragmentFunction = legacy_dual_function(fs); if (!d.fragmentFunction) return nil; }\n'
-                    '    if (k->atest && fs) {   // v28 alpha test: same entry from _ba library\n'
-                    '        id<MTLFunction> af = fsfn ? nil : at_fn(fs, d.fragmentFunction);\n'
-                    '        if (af) { d.fragmentFunction = af; atomic_fetch_add(&dm_alpha_swap, 1); }\n'
-                    '        else if (fsfn) atomic_fetch_add(&dm_alpha_specialized, 1);\n'
-                    '        else atomic_fetch_add(&dm_alpha_miss, 1);\n'
-                    '    }\n'
-                    '    d.rasterSampleCount')
-            replace(legacy_renderer,
-                    '    if (fs && fs->depth_out && !fsfn && (d.fragmentFunction == fs->fn || d.fragmentFunction == fs->fn_d) &&',
-                    '    if (fs && fs->depth_out && !fsfn && (k->atest || d.fragmentFunction == fs->fn || d.fragmentFunction == fs->fn_d) &&')
-            replace(legacy_renderer,
-                    'static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {\n    if (!sh->ae)',
-                    'static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {\n'
-                    '    if (nvn_stage == 1 && !metal_vertex && sh->has_alpha && atest_on()) at_bind(en, sh);   // v28, also without bindings\n'
-                    '    if (!sh->ae)')
-            replace(legacy_renderer,
-                    '    if (!vs || !fs || vs->rf.pos_attr < 0 || fs->rf.may_discard || fs->rf.writes_smask',
-                    '    if (!vs || !fs || vs->rf.pos_attr < 0 || fs->rf.may_discard || atest_on() || fs->rf.writes_smask')
-            replace(legacy_renderer,
-                    '        case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;',
-                    '        case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;\n'
-                    '        case OP_ALPHA_REF: S.alpha_ref = ((const p_alpha_ref *)a)->ref; break;   // v28 data for at_bind')
-            replace(legacy_renderer,
-                    '            case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_BLEND_COLOR: case OP_COPY_STRIDE:',
-                    '            case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_COPY_STRIDE:')
-
-
             # ---- overlay v22: safe TBDR split subset + pipeline LRU ----
             # Device proof (overlay21): gate complete, runtime_new=0,
             # attachment load/store 100-179MB/frame, thermal 2, resident
             # exact 26,444 + fill, footprint 1,812MB. Full TBDR set stays
-            # OFF (bindless readers missed -> black risk). v28 undo:
+            # OFF (bindless readers missed -> black risk). Undo:
             # v26 numbers proved load-elision cov=0 all session and
             # unwritten-store udc=3767 total (~0 MB/frame) while per-draw
             # wrote-scan ran every draw; both removed exactly. Only
@@ -835,7 +771,7 @@ def classic_engine(cache):
                     'int dm_nvn_ruler_truth(void) { tbdr_on(); return g_ruler_truth; }',
                     'int dm_nvn_ruler_truth(void) { tbdr_on(); return g_ruler_truth; }\n'
                     '_Atomic uint64_t g_ds_safe_cov_n, g_ds_safe_ds_n, g_ds_safe_udc_n;\n'
-                    'static int ds_safe_tbdr_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_DS_TBDR_SAFE"); v = !(e && !strcmp(e, "0")); MLOG("[ds-gpu] safe-tbdr subset=%d (ds-attach only; cov/udc undone v28 cov=0 udc~0; full TBDR off, bindless-safe; DM_DS_TBDR_SAFE=0 opt-out)", v); } return v && !tbdr_on(); }')
+                    'static int ds_safe_tbdr_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_DS_TBDR_SAFE"); v = !(e && !strcmp(e, "0")); MLOG("[ds-gpu] safe-tbdr subset=%d (ds-attach only; cov/udc undone cov=0 udc~0; full TBDR off, bindless-safe; DM_DS_TBDR_SAFE=0 opt-out)", v); } return v && !tbdr_on(); }')
             replace(legacy_renderer,
                     'int need = g_enc || !tbdr_on() ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0;',
                     'int need = g_enc || !(tbdr_on() || ds_safe_tbdr_on()) ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0; if (mode && !tbdr_on()) atomic_fetch_add(&g_ds_safe_ds_n, 1);')

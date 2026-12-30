@@ -165,6 +165,11 @@ static uint64_t g_ds_tex_unmapped, g_ds_tex_srgb, g_ds_tex_nomip,
                 g_ds_tex_swizzle, g_ds_tex_3d, g_ds_tex_cube;
 static uint64_t g_ds_tex_fmt41, g_ds_tex_fmt42, g_ds_tex_fmt44, g_ds_tex_fmt45;
 static uint64_t g_ds_tex_large_first, g_ds_tex_large_changed;
+// v29 watcher only: BC1 punch-through raw-block sample, swizzle alpha
+// select, no-mip-large and cube shapes. No behaviour change.
+static uint64_t g_ds_w_bc1_tex, g_ds_w_bc1_blocks, g_ds_w_bc1_punch_blocks,
+    g_ds_w_bc1_punch_texels, g_ds_w_swz_alpha_hist[8], g_ds_w_nomip_large,
+    g_ds_w_cube_n, g_ds_w_cube_nonsquare, g_ds_w_cube_levels;
 static _Atomic uint64_t g_ds_cache_hit, g_ds_cache_miss, g_ds_cache_populated,
     g_ds_cache_evicted, g_ds_cache_corrupt, g_ds_cache_dropped,
     g_ds_cache_files, g_ds_cache_bytes;
@@ -668,6 +673,17 @@ static void ds_tex_census_maybe(void) {
         (unsigned long long)g_ds_tex_large_first,
         (unsigned long long)g_ds_tex_large_changed);
     MLOG("%s", line);
+    MLOG("[ds-watch-tex] frame=%llu bc1_rgba tex=%llu sampled_blocks=%llu punch_blocks=%llu punch_texels=%llu "
+         "swz_alpha_hist=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu nomip_large=%llu cube=%llu cube_nonsquare=%llu cube_levels=%llu",
+         (unsigned long long)frame, (unsigned long long)g_ds_w_bc1_tex,
+         (unsigned long long)g_ds_w_bc1_blocks, (unsigned long long)g_ds_w_bc1_punch_blocks,
+         (unsigned long long)g_ds_w_bc1_punch_texels,
+         (unsigned long long)g_ds_w_swz_alpha_hist[0], (unsigned long long)g_ds_w_swz_alpha_hist[1],
+         (unsigned long long)g_ds_w_swz_alpha_hist[2], (unsigned long long)g_ds_w_swz_alpha_hist[3],
+         (unsigned long long)g_ds_w_swz_alpha_hist[4], (unsigned long long)g_ds_w_swz_alpha_hist[5],
+         (unsigned long long)g_ds_w_swz_alpha_hist[6], (unsigned long long)g_ds_w_swz_alpha_hist[7],
+         (unsigned long long)g_ds_w_nomip_large, (unsigned long long)g_ds_w_cube_n,
+         (unsigned long long)g_ds_w_cube_nonsquare, (unsigned long long)g_ds_w_cube_levels);
 }
 // Bake-gate census line; the whole-game TPF phase runs right after
 // this in dm_bake_run (dm_ds_tpf_bake, dm_ds_tpf.inc).
@@ -711,6 +727,56 @@ static id<MTLTexture> dm_ds_tex_first_upload(const tex_t *t, uint64_t *stamp) {
     if (t->set_swz) g_ds_tex_swizzle++;
     if (t->d.target == 2) g_ds_tex_3d++;
     if (t->d.target == 8 || t->d.target == 9) g_ds_tex_cube++;
+    {   // v29 watcher samples (capped logs, counters always)
+        unsigned alpha_sel = t->set_swz ? (t->swz >> 9 & 7) : 5;
+        if (alpha_sel < 8) g_ds_w_swz_alpha_hist[alpha_sel]++;
+        static unsigned swz_samples, nomip_samples, cube_samples, bc1_samples;
+        if ((alpha_sel != 5 || t->d.format == 0x42) && swz_samples++ < 16)
+            MLOG("[ds-watch-tex] swizzle fmt=%#x %ux%ux%u levels=%u target=%d set_swz=%d swz=%u%u%u%u alpha_sel=%u serial=%llu",
+                 t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target,
+                 t->set_swz, t->swz & 7, t->swz >> 3 & 7, t->swz >> 6 & 7, t->swz >> 9 & 7,
+                 alpha_sel, (unsigned long long)t->serial);
+        if (t->d.levels <= 1 && (uint64_t)t->d.width * t->d.height >= 65536) {
+            g_ds_w_nomip_large++;
+            if (nomip_samples++ < 16)
+                MLOG("[ds-watch-tex] nomip-large fmt=%#x %ux%ux%u levels=%u target=%d bytes=%llu serial=%llu",
+                     t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target,
+                     (unsigned long long)t->L.size, (unsigned long long)t->serial);
+        }
+        if (t->d.target == 8 || t->d.target == 9) {
+            g_ds_w_cube_n++; g_ds_w_cube_levels += t->d.levels;
+            if (t->d.width != t->d.height) g_ds_w_cube_nonsquare++;
+            if (cube_samples++ < 16)
+                MLOG("[ds-watch-tex] cube fmt=%#x %ux%ux%u levels=%u target=%d swz_set=%d alpha_sel=%u serial=%llu",
+                     t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target,
+                     t->set_swz, alpha_sel, (unsigned long long)t->serial);
+        }
+        if (t->d.format == 0x42 || t->d.format == 0x46) {
+            // Raw 8-byte BC1 blocks stay intact under block-linear
+            // permutation; stride-sample at most 16384 blocks/texture.
+            uint64_t total_blocks = t->L.size / 8, step = total_blocks > 16384 ? total_blocks / 16384 : 1;
+            uint64_t sampled = 0, punch_b = 0, punch_t = 0;
+            const uint8_t *mem = t->mem;
+            for (uint64_t b = 0; b < total_blocks && sampled < 16384; b += step) {
+                const uint8_t *blk = mem + b * 8;
+                unsigned c0 = blk[0] | blk[1] << 8, c1 = blk[2] | blk[3] << 8;
+                sampled++;
+                if (c0 <= c1) {
+                    unsigned idx = blk[4] | blk[5] << 8 | blk[6] << 16 | (unsigned)blk[7] << 24, n3 = 0;
+                    for (int i = 0; i < 16; i++) if (((idx >> (2 * i)) & 3) == 3) n3++;
+                    if (n3) { punch_b++; punch_t += n3; }
+                }
+            }
+            g_ds_w_bc1_tex++; g_ds_w_bc1_blocks += sampled;
+            g_ds_w_bc1_punch_blocks += punch_b; g_ds_w_bc1_punch_texels += punch_t;
+            if (bc1_samples++ < 16)
+                MLOG("[ds-watch-tex] bc1-punch fmt=%#x %ux%ux%u levels=%u target=%d sampled_blocks=%llu/%llu punch_blocks=%llu punch_texels=%llu alpha_sel=%u serial=%llu",
+                     t->d.format, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target,
+                     (unsigned long long)sampled, (unsigned long long)total_blocks,
+                     (unsigned long long)punch_b, (unsigned long long)punch_t, alpha_sel,
+                     (unsigned long long)t->serial);
+        }
+    }
     {   // v18 burst + cube/no-mip detail (capped): name the exact
         // textures behind new-place stalls and cube/no-mip defects.
         static uint64_t burst_frame; static unsigned burst_n, detail_n;

@@ -42,25 +42,66 @@ static int dm_ds_prim_on(void) {
              on ? "on" : "OFF v12-missing-pass", e ?: "1-default"); }
     return on;
 }
-// Alpha test (overlay v28): legacy renderer never wired NVN alpha
-// func/ref, so BC1-RGBA punch-through foliage/decal quads drew solid
-// (dotted checker/wire boxes, v26 pics; cache 100% miss 0). Port of
-// pinned modern atest/at_fn/at_bind using shipped _ba metallibs.
-// DM_DS_ALPHA=0 restores v27 exactly. DM_DS_BC1_ALPHA must stay unset:
-// alpha-one would defeat the test and break real cutouts.
-static _Atomic uint64_t dm_alpha_key_on, dm_alpha_no_alpha, dm_alpha_int_cfmt,
-    dm_alpha_slice, dm_alpha_swap, dm_alpha_miss, dm_alpha_specialized,
-    dm_alpha_binds, dm_alpha_load_ok, dm_alpha_load_fail,
-    dm_alpha_prim_conflict, dm_alpha_func_hist[8];
-static _Atomic uint32_t dm_alpha_last_ref_bits;
-static int dm_ds_alpha_on(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_DS_ALPHA"); on = !(e && !strcmp(e, "0"));
-        MLOG("[ds-alpha] alpha test %s (DM_DS_ALPHA=%s; _ba metallibs buffer30; DM_DS_BC1_ALPHA must be unset)",
-             on ? "on" : "OFF v27-behaviour", e ?: "1-default"); }
-    return on;
+// v29 watcher only (preload+alpha undone exactly): cheap counters +
+// capped samples, no behaviour. Pass signatures, sync-vs-predictive
+// compile misses, delivered alpha state (never applied), AO store.
+static uint64_t ds_w_pass_n, ds_w_pass_bytes, ds_w_pso_sync, ds_w_pso_taken,
+    ds_w_pso_lmap, ds_w_pso_variant, ds_w_pso_fail, ds_w_pso_kicked;
+static uint64_t ds_w_pso_sync_ns, ds_w_pso_taken_ns;
+static uint64_t ds_w_alpha_ref_ops, ds_w_alpha_miss_hist[9];
+static float ds_w_alpha_ref_last, ds_w_alpha_ref_min, ds_w_alpha_ref_max;
+static uint64_t ds_w_ao_n, ds_w_ao_imgw, ds_w_ao_wrote, ds_w_ao_dc, ds_w_ao_store;
+typedef struct { uint64_t sig, n, bytes; uint32_t tw, th, c0, df, sf, samples; int mode, natt, nload; } ds_w_pass_ent;
+static ds_w_pass_ent ds_w_pass_tab[32];
+static void dm_ds_watch_pass(unsigned tw, unsigned th, const uint32_t cfmt[8],
+                             uint32_t df, uint32_t sf, uint32_t samples,
+                             int mode, int natt, int nload, uint64_t bytes) {
+    uint64_t sig = 1469598103934665603ull;
+    uint32_t v[13] = {tw, th, cfmt[0], cfmt[1], cfmt[2], cfmt[3], cfmt[4], cfmt[5], cfmt[6], cfmt[7], df, sf, samples};
+    for (int i = 0; i < 13; i++) { sig ^= v[i] + (uint64_t)mode * 131 + (uint64_t)natt * 17 + (uint64_t)nload; sig *= 1099511628211ull; }
+    ds_w_pass_n++; ds_w_pass_bytes += bytes;
+    ds_w_pass_ent *e = &ds_w_pass_tab[sig & 31];
+    if (e->sig != sig) {
+        static int samples_logged;
+        *e = (ds_w_pass_ent){sig, 0, 0, tw, th, cfmt[0], df, sf, samples, mode, natt, nload};
+        if (samples_logged++ < 24)
+            MLOG("[ds-watch2] pass sig=%016llx dims=%ux%u cfmt=%u/%u/%u/%u dfmt=%u sfmt=%u samples=%u mode=%d natt=%d nload=%d bytes=%llu",
+                 (unsigned long long)sig, tw, th, cfmt[0], cfmt[1], cfmt[2], cfmt[3], df, sf, samples, mode, natt, nload,
+                 (unsigned long long)bytes);
+    }
+    e->n++; e->bytes += bytes;
+}
+static void dm_ds_watch_pso(int taken, int lmap, int variant, int ok,
+                            uint64_t kicked_delta, uint64_t ns,
+                            const char *vs, const char *fs, unsigned tw, unsigned th, unsigned alpha_func) {
+    ds_w_pso_kicked += kicked_delta;
+    if (taken) { ds_w_pso_taken++; ds_w_pso_taken_ns += ns; }
+    else { ds_w_pso_sync++; ds_w_pso_sync_ns += ns; }
+    if (lmap) ds_w_pso_lmap++;
+    if (variant) ds_w_pso_variant++;
+    if (!ok) ds_w_pso_fail++;
+    static int samples_logged;
+    if (!taken && samples_logged++ < 24)
+        MLOG("[ds-watch2] pso sync-miss vs=%s fs=%s dims=%ux%u lmap=%d variant=%d ok=%d kicked_delta=%llu ms=%.1f alpha_func=%u alpha_ref=%.4f",
+             vs ?: "-", fs ?: "-", tw, th, lmap, variant, ok,
+             (unsigned long long)kicked_delta, ns / 1e6,
+             alpha_func, ds_w_alpha_ref_last);
+}
+static void dm_ds_watch_alpha_ref(float ref) {
+    if (!ds_w_alpha_ref_ops || ref < ds_w_alpha_ref_min) ds_w_alpha_ref_min = ref;
+    if (!ds_w_alpha_ref_ops || ref > ds_w_alpha_ref_max) ds_w_alpha_ref_max = ref;
+    ds_w_alpha_ref_last = ref; ds_w_alpha_ref_ops++;
+}
+static void dm_ds_watch_alpha_miss(unsigned func, const char *fs) {
+    if (func < 9) ds_w_alpha_miss_hist[func]++;
+    static int samples_logged;
+    if (func && func != 8 && samples_logged++ < 16)
+        MLOG("[ds-watch2] alpha delivered fs=%s func=%u ref=%.4f ref_ops=%llu applied=0 (v28 alpha undone)",
+             fs ?: "-", func, ds_w_alpha_ref_last, (unsigned long long)ds_w_alpha_ref_ops);
 }
 static void dm_ds_store_note(int idx, int depth, int imgw, int wrote, int dontcare) {
+    ds_w_ao_n++; ds_w_ao_imgw += !!imgw; ds_w_ao_wrote += !!wrote;
+    if (dontcare) ds_w_ao_dc++; else ds_w_ao_store++;
     static int n;
     if (n++ < 8) MLOG("[ds-black] store decision idx=%d depth=%d prim_emu=1 imgw=%d raster_wrote=%d store=%s",
                       idx, depth, imgw, wrote, dontcare ? "DontCare" : "Store");
@@ -234,7 +275,6 @@ static void dm_ds_log_frame(uint64_t frame) {
 // low-frequency early return).
 static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) {
     dm_ds_prim_on();   // log toggle once early
-    dm_ds_alpha_on();
     if (!dm_ds_log_on()) return;
     uint32_t sorted[DS_FT_RING]; int n = 0;
     for (int i = 0; i < DS_FT_RING; i++) if (ds_ft_us[i]) sorted[n++] = ds_ft_us[i];
@@ -329,33 +369,31 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
          (unsigned long long)ds_spikes,
          (unsigned long long)ds_spike_compile, (unsigned long long)ds_spike_upload,
          (unsigned long long)ds_spike_draws, (unsigned long long)ds_spike_other);
-    { static uint64_t p_key, p_no, p_int, p_slice, p_swap, p_miss, p_spec, p_binds, p_ok, p_fail, p_prim;
-      uint64_t a_key = atomic_load(&dm_alpha_key_on), a_no = atomic_load(&dm_alpha_no_alpha),
-               a_int = atomic_load(&dm_alpha_int_cfmt), a_slice = atomic_load(&dm_alpha_slice),
-               a_swap = atomic_load(&dm_alpha_swap), a_miss = atomic_load(&dm_alpha_miss),
-               a_spec = atomic_load(&dm_alpha_specialized), a_binds = atomic_load(&dm_alpha_binds),
-               a_ok = atomic_load(&dm_alpha_load_ok), a_fail = atomic_load(&dm_alpha_load_fail),
-               a_prim = atomic_load(&dm_alpha_prim_conflict);
-      uint32_t ref_bits = atomic_load(&dm_alpha_last_ref_bits); float ref; memcpy(&ref, &ref_bits, 4);
-      MLOG("[ds-alpha] frame=%llu dkey_on=%llu dno_alpha=%llu dint_cfmt=%llu dslice=%llu "
-           "dswap=%llu dmiss=%llu dspecialized_skip=%llu dbinds=%llu dload_ok=%llu dload_fail=%llu "
-           "dprim_conflict=%llu func_hist=%llu/%llu/%llu/%llu/%llu/%llu/%llu last_ref=%.4f total_binds=%llu",
-           frame, (unsigned long long)(a_key-p_key), (unsigned long long)(a_no-p_no),
-           (unsigned long long)(a_int-p_int), (unsigned long long)(a_slice-p_slice),
-           (unsigned long long)(a_swap-p_swap), (unsigned long long)(a_miss-p_miss),
-           (unsigned long long)(a_spec-p_spec), (unsigned long long)(a_binds-p_binds),
-           (unsigned long long)(a_ok-p_ok), (unsigned long long)(a_fail-p_fail),
-           (unsigned long long)(a_prim-p_prim),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[1]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[2]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[3]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[4]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[5]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[6]),
-           (unsigned long long)atomic_load(&dm_alpha_func_hist[7]),
-           ref, (unsigned long long)a_binds);
-      p_key=a_key; p_no=a_no; p_int=a_int; p_slice=a_slice; p_swap=a_swap; p_miss=a_miss;
-      p_spec=a_spec; p_binds=a_binds; p_ok=a_ok; p_fail=a_fail; p_prim=a_prim; }
+    { static uint64_t pp, psync, ptaken, pkick, pao;
+      MLOG("[ds-watch2] frame=%llu pass d=%llu sig_top_n=%llu att_bytes_per_pass=%.0f "
+           "pso sync=%llu/%.1fms taken=%llu/%.1fms kicked=%llu lmap=%llu variant=%llu fail=%llu "
+           "alpha ref_ops=%llu ref=%.4f min=%.4f max=%.4f miss_hist=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu applied=0 "
+           "ao d=%llu imgw=%llu wrote=%llu dontcare=%llu store=%llu",
+           frame, (unsigned long long)(ds_w_pass_n - pp),
+           (unsigned long long)ds_w_pass_tab[0].n,
+           ds_w_pass_n ? (double)ds_w_pass_bytes / (double)ds_w_pass_n : 0,
+           (unsigned long long)(ds_w_pso_sync - psync), ds_w_pso_sync_ns / 1e6,
+           (unsigned long long)(ds_w_pso_taken - ptaken), ds_w_pso_taken_ns / 1e6,
+           (unsigned long long)(ds_w_pso_kicked - pkick),
+           (unsigned long long)ds_w_pso_lmap, (unsigned long long)ds_w_pso_variant,
+           (unsigned long long)ds_w_pso_fail,
+           (unsigned long long)ds_w_alpha_ref_ops, ds_w_alpha_ref_last,
+           ds_w_alpha_ref_min, ds_w_alpha_ref_max,
+           (unsigned long long)ds_w_alpha_miss_hist[0], (unsigned long long)ds_w_alpha_miss_hist[1],
+           (unsigned long long)ds_w_alpha_miss_hist[2], (unsigned long long)ds_w_alpha_miss_hist[3],
+           (unsigned long long)ds_w_alpha_miss_hist[4], (unsigned long long)ds_w_alpha_miss_hist[5],
+           (unsigned long long)ds_w_alpha_miss_hist[6], (unsigned long long)ds_w_alpha_miss_hist[7],
+           (unsigned long long)ds_w_alpha_miss_hist[8],
+           (unsigned long long)(ds_w_ao_n - pao), (unsigned long long)ds_w_ao_imgw,
+           (unsigned long long)ds_w_ao_wrote, (unsigned long long)ds_w_ao_dc,
+           (unsigned long long)ds_w_ao_store);
+      pp = ds_w_pass_n; psync = ds_w_pso_sync; ptaken = ds_w_pso_taken;
+      pkick = ds_w_pso_kicked; pao = ds_w_ao_n; }
     ds_prev_bc = bc_mb; ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;
     ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
     ds_prev_samples = samples; ds_prev_presses = presses; ds_prev_drags = drags;
