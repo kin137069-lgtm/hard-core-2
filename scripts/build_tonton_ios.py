@@ -281,8 +281,14 @@ def classic_engine(cache):
             # fixups+shader_map only; Metal rejects incompatible
             # archive safely and rebuilds.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
-                    'device.name ?: @"unknown", @(device.registryID), @(osbuild) ?: @"unknown",\n        NSProcessInfo.processInfo.operatingSystemVersionString];',
-                    'device.name ?: @"unknown", @"stable-identity-v26"];')
+                    '@(device.registryID)',
+                    '@"stable-identity-v26"')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '@(osbuild) ?: @"unknown"',
+                    '@"stable-os"')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'NSProcessInfo.processInfo.operatingSystemVersionString',
+                    '@"stable-os-version"')
             # v23 fresh generation must not destroy the previous saved
             # archive file when the new generation later serializes.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
