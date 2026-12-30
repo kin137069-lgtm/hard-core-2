@@ -771,8 +771,10 @@ static id<MTLRenderPipelineState> dm_bake_direct_build(pso_key *k, NvShader *vs,
     }
     id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:d error:error];
     NSString *why = error && *error ? (*error).localizedDescription : nil;
-    if (!ps && fs && fs->fn_p && dm_ds_prim_on() && d.fragmentFunction == fs->fn &&
+    if (!ps && fs && fs->fn_p && dm_ds_prim_on() &&
+        (d.fragmentFunction == fs->fn || (fs->afn[0] && d.fragmentFunction == fs->afn[0])) &&
         [why containsString:@"primitive_id"]) {
+        if (k->atest) atomic_fetch_add(&dm_alpha_prim_conflict, 1);   // main0_q has no _ba entry: AO retry drops alpha test, counted
         // Guard black AO, direct: main0_q retry, NO archive capture, NO
         // pso_build fallback (v16 fallback re-poisoned serialize).
         d.fragmentFunction = fs->fn_p;
@@ -814,7 +816,7 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
     // (v17, proven poison: serialize "expecting fragment stage in
     // pipeline no. 10" at added=16): fn_u (all-uint), dual-source,
     // fn_p prim-emu, non-point vertex, specialized/merged fsfn.
-    int variant = fsfn != nil || k->fsfn != NULL;
+    int variant = fsfn != nil || k->fsfn != NULL || k->atest;   // v28 alpha _ba variant: direct+resident, never archive
     if (fs && !fsfn) {
         if (fs->fn_u && legacy_pso_all_uint(k, fs, merged)) variant = 1;
         if (fs->has_dual && k->cfmt[0] && (!merged || k->lmap[0] == 0) &&
@@ -1375,7 +1377,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
     NSMutableDictionary<NSData *, NSNumber *> *blend_freq = [NSMutableDictionary dictionary];
     NSMutableSet<NSNumber *> *topologies = [NSMutableSet set];
     char shex[sizeof(pso_skey) * 2 + 1];
-    NSUInteger recorded_unique = 0;
+    NSUInteger recorded_unique = 0, atest_bases = 0, atest_stripped = 0;
     for (NSString *line in recorded) {
         NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
         if (c.count < 2) continue;
@@ -1387,6 +1389,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
         if ([seen containsObject:hex]) continue;
         [seen addObject:hex]; recorded_unique++;
         if (sk.merged || sk.fz || !sk.fs[0] || !sk.vs[0]) continue;
+        if (sk.k.atest) { atest_bases++; sk.k.atest = 0; }   // v28: fill crosses stay plain; exact atest rows build in gate, unvisited atest records at runtime
         [bases addObject:[NSData dataWithBytes:&sk length:sizeof sk]];
         NSData *cf = [NSData dataWithBytes:sk.k.cfmt length:sizeof sk.k.cfmt];
         cfmt_freq[cf] = @(cfmt_freq[cf].unsignedLongValue + 1);
@@ -1452,6 +1455,7 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
             for (NSData *vd in variants) {
                 if (cand.count >= cap) break;
                 pso_skey v; [vd getBytes:&v length:sizeof v];
+                if (v.k.atest) { atest_stripped++; v.k.atest = 0; }
                 v.k.vs = v.k.fs = v.k.fsfn = NULL;
                 pso_key_norm(&v.k, 0);
                 pso_skey_hex(&v, shex);
@@ -1465,12 +1469,13 @@ static void dm_bake_synthetic_fill(dm_bake_ctx *ctxp, NSArray<NSString *> *recor
     g_bake_recorded_unique = recorded_unique;
     MLOG("[bake] pipeline fill enumeration: recorded_unique_normed=%lu plain_bases=%lu "
          "templates cfmt_sets=%lu depth_pairs=%lu blend_templates=%lu topologies=%lu "
-         "synthetic_candidates=%lu cap=%s (seed+recorded pairs x observed state, "
+         "synthetic_candidates=%lu cap=%s atest_bases=%lu atest_stripped=%lu (seed+recorded pairs x observed state, "
          "one-dimension rounds first; MTD/FLVER enumeration not available in session)",
          (unsigned long)recorded_unique, (unsigned long)bases.count,
          (unsigned long)cfmts.count, (unsigned long)depths.count,
          (unsigned long)blends.count, (unsigned long)topologies.count,
-         (unsigned long)cand.count, cap == NSUIntegerMax ? "uncapped" : [[NSString stringWithFormat:@"%lu", (unsigned long)cap] UTF8String]);
+         (unsigned long)cand.count, cap == NSUIntegerMax ? "uncapped" : [[NSString stringWithFormat:@"%lu", (unsigned long)cap] UTF8String],
+         (unsigned long)atest_bases, (unsigned long)atest_stripped);
     if (!cand.count) { g_bake_fill_ms = (bp_now() - fill_t0) / 1000000ull;
         atomic_store(&g_bake_synth_phase, 0); return; }
     atomic_fetch_add(&g_prepare_total, (uint32_t)cand.count);
@@ -1951,13 +1956,13 @@ static void dm_bake_run(void) {
     // this device's recorded rows. Shader variants persist as
     // metallib files already (entry_u/entry_d/entry_p in the same
     // libraries); census them by name so the log proves it.
-    NSUInteger var_eu = 0, var_ed = 0, var_ep = 0, var_libs = 0, var_jsons = 0;
+    NSUInteger var_eu = 0, var_ed = 0, var_ep = 0, var_libs = 0, var_jsons = 0, var_ba = 0, var_alpha = 0;
     uint64_t files_t0 = bp_now();
     {
-        NSUInteger eu = 0, ed = 0, ep = 0, libs = 0, jsons = 0;
+        NSUInteger eu = 0, ed = 0, ep = 0, libs = 0, jsons = 0, ba = 0, alpha = 0;
         for (NSString *name in [NSFileManager.defaultManager
                  contentsOfDirectoryAtPath:g_msl_dir error:nil]) {
-            if ([name hasSuffix:@".metallib"]) libs++;
+            if ([name hasSuffix:@".metallib"]) { libs++; if ([name hasSuffix:@"_ba.metallib"]) ba++; }
             else if ([name hasSuffix:@".json"]) {
                 jsons++;
                 NSString *j = [NSString stringWithContentsOfFile:
@@ -1966,13 +1971,15 @@ static void dm_bake_run(void) {
                 if ([j containsString:@"entry_u"]) eu++;
                 if ([j containsString:@"entry_d"]) ed++;
                 if ([j containsString:@"entry_p"]) ep++;
+                if ([j containsString:@"\"alpha\""]) alpha++;
             }
         }
         MLOG("[bake] shader-variant census (persisted metallib files): metallibs=%lu "
-             "shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu dir=%s",
+             "shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu alpha_ba=%lu alpha_json=%lu dir=%s",
              (unsigned long)libs, (unsigned long)jsons, (unsigned long)eu,
-             (unsigned long)ed, (unsigned long)ep, g_msl_dir.UTF8String);
-        var_eu = eu; var_ed = ed; var_ep = ep; var_libs = libs; var_jsons = jsons;
+             (unsigned long)ed, (unsigned long)ep, (unsigned long)ba,
+             (unsigned long)alpha, g_msl_dir.UTF8String);
+        var_eu = eu; var_ed = ed; var_ep = ep; var_libs = libs; var_jsons = jsons; var_ba = ba; var_alpha = alpha;
     }
     uint64_t files_ms = (bp_now() - files_t0) / 1000000ull;
     {
@@ -2064,11 +2071,12 @@ static void dm_bake_run(void) {
         MLOG("[ds-census] class=shaders total=%u built_loaded=%u skipped_valid=%u failed=0 ms=%llu (prebuilt metallibs in IPA loaded in gate; no on-device D3D9->MSL translation/compile like bazomba)",
              sh_total, atomic_load(&ctxp->sh_ok), atomic_load(&ctxp->sh_skip),
              (unsigned long long)shaders_ms);
-        MLOG("[ds-census] class=files total=%lu built=0 skipped_valid=%lu failed=0 ms=%llu metallibs=%lu shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu (variant entries persist inside metallib files)",
+        MLOG("[ds-census] class=files total=%lu built=0 skipped_valid=%lu failed=0 ms=%llu metallibs=%lu shader_json=%lu entry_u=%lu entry_d=%lu entry_p=%lu alpha_ba=%lu alpha_json=%lu (variant entries persist inside metallib files)",
              (unsigned long)var_jsons, (unsigned long)var_jsons,
              (unsigned long long)files_ms, (unsigned long)var_libs,
              (unsigned long)var_jsons, (unsigned long)var_eu,
-             (unsigned long)var_ed, (unsigned long)var_ep);
+             (unsigned long)var_ed, (unsigned long)var_ep,
+             (unsigned long)var_ba, (unsigned long)var_alpha);
         MLOG("[ds-census] class=exact_pipelines total_unique=%llu built_resident_ok=%u skipped_valid=%llu failed=%u ms=%llu archive=%u direct=%u quarantined=%u resident_claimed=%u g_pso=%u frozen=%d truly_new=%llu",
              (unsigned long long)g_bake_recorded_unique,
              atomic_load(&g_bake_exact_ok),
