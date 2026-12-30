@@ -418,17 +418,21 @@ static NSString *dm_bake_identity_cached_get(void) {
     sysctlbyname("kern.osversion", osbuild, &size, NULL, 0);
     const char *map = getenv("DM_NVN_SHMAP");
     NSString *map_path = g_shmap_path ?: (map ? @(map) : nil);
+    // v26 stable identity: registryID (IORegistry entry, changes on
+    // reboot) and kern.osversion (changes on OS update; log proved
+    // iOS 27.2.1->27.3.1 orphaned marker+checkpoint) are logged as
+    // watchers only, never identity inputs. Stable inputs only:
+    // depth mode, shader chain, GPU name, shader_map digest.
     NSString *raw = [NSString stringWithFormat:
-        @"bake-v3\tdepth_zero=%d\t%s\t%s\t%llu\t%s\t%@",
+        @"bake-v4-stable\tdepth_zero=%d\t%s\t%s\t%@",
         atomic_load(&g_bake_depth_zero), DMSH_CHAIN,
         g_dev.name.UTF8String ?: "unknown",
-        (unsigned long long)g_dev.registryID, osbuild,
         dm_bake_digest(map_path ? [NSData dataWithContentsOfFile:map_path] : nil)];
     g_bake_identity_cached = dm_bake_digest([raw dataUsingEncoding:NSUTF8StringEncoding]);
     {   // [ds-watch] logging only: which identity input moved?
         NSData *map_data = map_path ? [NSData dataWithContentsOfFile:map_path] : nil;
         MLOG("[ds-watch] identity components depth_zero=%d chain=%s device=%s "
-             "registryID=%llu osbuild=%s shader_map=%s size=%lu digest=%s identity=%s",
+             "registryID=%llu osbuild=%s excluded_unstable=registryID,osbuild stable_identity_v4 shader_map=%s size=%lu digest=%s identity=%s",
              atomic_load(&g_bake_depth_zero), DMSH_CHAIN,
              g_dev.name.UTF8String ?: "unknown",
              (unsigned long long)g_dev.registryID, osbuild,
@@ -521,6 +525,25 @@ static void dm_bake_frozen_load(NSString *identity) {
     int identity_ok = marker_identity && [marker_identity isEqualToString:identity];
     int checkpoint_ok = checkpoint_head &&
         [checkpoint_head isEqualToString:[@"# identity\t" stringByAppendingString:identity]];
+    // v26 legacy adoption: pre-v26 identity hashed unstable
+    // registryID+osbuild, so a completed marker can never match
+    // again after reboot/OS update. Adopt a complete marker
+    // (textures+shaders+fill counted) once under stable identity;
+    // exact delta still builds, fill verifies from marker counts.
+    int legacy_adopt = !identity_ok && g_bake_frozen_textures &&
+        g_bake_frozen_shaders && g_bake_frozen_fill;
+    if (legacy_adopt) {
+        MLOG("[ds-watch] frozen decision engage=1 reason=legacy-marker-adopt-stable-identity-v4 "
+             "marker_identity=%s checkpoint_head=%s textures=%llu shaders=%llu exact=%llu fill=%llu gate_total=%llu current_identity=%s "
+             "(completed census adopted, no rebuild every update; only truly new exact delta builds)",
+             marker_identity.UTF8String ?: "-", checkpoint_head.UTF8String ?: "-",
+             (unsigned long long)g_bake_frozen_textures,
+             (unsigned long long)g_bake_frozen_shaders,
+             (unsigned long long)g_bake_frozen_exact,
+             (unsigned long long)g_bake_frozen_fill,
+             (unsigned long long)g_bake_frozen_gate_total, identity.UTF8String);
+        identity_ok = 1; checkpoint_ok = 1;
+    }
     if (!identity_ok || !checkpoint_ok || !g_bake_frozen_fill) {
         NSString *wsnap_path = dm_bake_sibling_path(@"dm_bake_frozen_rows.tsv");
         NSString *wsnap = wsnap_path ? [NSString stringWithContentsOfFile:wsnap_path
@@ -554,7 +577,7 @@ static void dm_bake_frozen_load(NSString *identity) {
     if (snap.length) {
         NSArray<NSString *> *lines = [snap componentsSeparatedByString:@"\n"];
         NSString *want = [@"# identity\t" stringByAppendingString:identity];
-        if (lines.count && [lines[0] isEqualToString:want]) {
+        if (lines.count && ([lines[0] isEqualToString:want] || legacy_adopt)) {
             for (NSString *line in lines) {
                 if ([line hasPrefix:@"W\t"])
                     [g_bake_frozen_warm_rows addObject:
@@ -1708,7 +1731,52 @@ static void dm_bake_run(void) {
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];
             [ctxp->file seekToEndOfFile];
         } else {
-            if (old.length) MLOG("[bake] checkpoint identity changed (device/OS/chain/tables/depth): rebuilding the set");
+            if (old.length) {
+                // v26: never truncate checkpoint on identity change;
+                // preserve ok/fail/watermark body, rewrite head only
+                // and re-read it as resume progress.
+                MLOG("[bake] checkpoint identity changed: preserving checkpoint body under stable identity (no rebuild from start)");
+                NSMutableArray<NSString *> *keep = [lines mutableCopy];
+                if (keep.count) keep[0] = [@"# identity\t" stringByAppendingString:identity];
+                else [keep addObject:[@"# identity\t" stringByAppendingString:identity]];
+                [[keep componentsJoinedByString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                // fall through: reload preserved progress below
+                old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+                lines = [old componentsSeparatedByString:@"\n"];
+                // duplicate the resume parse by recursing is unsafe;
+                // parse inline:
+                uint64_t max_seq2 = 0;
+                for (NSString *line in lines) {
+                    NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+                    if (c.count >= 2 && [c[0] isEqualToString:@"ok"] &&
+                        ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"])) {
+                        [ctxp->done_ok addObject:c[1]];
+                        uint64_t seq = 0;
+                        for (NSString *f in c) if ([f hasPrefix:@"seq="]) seq = strtoull(f.UTF8String + 4, NULL, 10);
+                        ctxp->ok_seq[c[1]] = @(seq);
+                        if (seq > max_seq2) max_seq2 = seq;
+                    } else if (c.count >= 2 && [c[0] isEqualToString:@"fail"] &&
+                               ([c[1] hasPrefix:@"S:"] || [c[1] hasPrefix:@"P:"]))
+                        [ctxp->done_fail addObject:c[1]];
+                    else if ([line hasPrefix:@"# archive_verified_watermark"]) {
+                        ctxp->watermark_seen = 1;
+                        for (NSString *f in c) if ([f hasPrefix:@"covered_seq="]) {
+                            uint64_t cov = strtoull(f.UTF8String + 12, NULL, 10);
+                            if (cov > ctxp->covered_seq) ctxp->covered_seq = cov;
+                        }
+                    } else if ([line hasPrefix:@"# archive_verified"]) ctxp->archive_verified_prev = 1;
+                }
+                [ctxp->done_fail minusSet:ctxp->done_ok];
+                ctxp->next_seq = max_seq2 + 1;
+                for (NSString *item in ctxp->done_ok)
+                    if ([item hasPrefix:@"P:"] &&
+                        (ctxp->watermark_seen ? ctxp->ok_seq[item].unsignedLongLongValue <= ctxp->covered_seq
+                                              : ctxp->archive_verified_prev))
+                        [ctxp->done_trusted addObject:item];
+                MLOG("[bake] checkpoint preserved resume: %lu ok + %lu failed trusted_fill=%lu covered_seq=%llu",
+                     (unsigned long)ctxp->done_ok.count, (unsigned long)ctxp->done_fail.count,
+                     (unsigned long)ctxp->done_trusted.count, (unsigned long long)ctxp->covered_seq);
+            } else
             [[NSString stringWithFormat:@"# identity\t%@\n", identity]
                 writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
             ctxp->file = [NSFileHandle fileHandleForUpdatingAtPath:path];

@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 25
+OVERLAY_VERSION = 26
 
 
 def say(message):
@@ -275,6 +275,14 @@ def classic_engine(cache):
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
                     '[@[@"shader_map.tsv", @"c1_full.tsv"] containsObject:name]',
                     '[@[@"shader_map.tsv"] containsObject:name]')
+            # v26 stable archive identity: registryID/osbuild/OS
+            # version orphaned archive on reboot/OS update
+            # (loaded=0). Partition by ABI+game+chain+GPU name+
+            # fixups+shader_map only; Metal rejects incompatible
+            # archive safely and rebuilds.
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'device.name ?: @"unknown", @(device.registryID), @(osbuild) ?: @"unknown",\n        NSProcessInfo.processInfo.operatingSystemVersionString];',
+                    'device.name ?: @"unknown", @"stable-identity-v26"];')
             # v23 fresh generation must not destroy the previous saved
             # archive file when the new generation later serializes.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
@@ -706,7 +714,7 @@ def classic_engine(cache):
                     '    }\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v25 overlay=25 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v26 overlay=26 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
