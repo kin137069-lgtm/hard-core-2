@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 29
+OVERLAY_VERSION = 30
 
 
 def say(message):
@@ -680,7 +680,7 @@ def classic_engine(cache):
             # Logs/Crashes/crash-*.txt are merged into it once
             # (tail-capped) and removed, so one file holds launcher,
             # bake, [ds], black, input, lifecycle and crash sections.
-            # Cap: over 6 MB keep last 3 MB. Crash handler already
+            # Cap: never over 5 MB (rotate 4.8 MB, keep 2.4 MB tail). Crash handler already
             # writes [dm] CRASH to stderr = this same file.
             replace('dm/ios/Sources/main.m',
                     '    // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong\n'
@@ -735,25 +735,44 @@ def classic_engine(cache):
                     '            [fm removeItemAtPath:hist error:nil];\n'
                     '        }\n'
                     '    }\n'
-                    '    {   // cap: over 6 MB keep last 3 MB, same single file\n'
-                    '        NSDictionary *at = [fm attributesOfItemAtPath:log error:nil];\n'
-                    '        unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];\n'
-                    '        if (sz > 6291456) {\n'
+                    '    // cap=5000000-keep-2400000: Hamza log must not pass 5 MB.\n'
+                    '    // Rotate at 4.8 MB (startup + 1 s runtime check), keep the\n'
+                    '    // last 2.4 MB tail in the same single file, so a crash tail\n'
+                    '    // at EOF survives rotation and the next session.\n'
+                    '    void (^ds_log_rotate)(void) = ^{\n'
+                    '        @autoreleasepool {\n'
+                    '            NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:log error:nil];\n'
+                    '            unsigned long long sz = [at[NSFileSize] unsignedLongLongValue];\n'
+                    '            if (sz <= 4800000) return;\n'
                     '            NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:log];\n'
-                    '            [in seekToFileOffset:sz - 3145728];\n'
-                    '            NSData *tail = [in readDataToEndOfFile]; [in closeFile];\n'
-                    '            [tail writeToFile:log atomically:YES];\n'
+                    '            if (!in) return;\n'
+                    '            [in seekToFileOffset:sz - 2400000];\n'
+                    '            NSMutableData *tail = [[in readDataToEndOfFile] mutableCopy]; [in closeFile];\n'
+                    '            const char *bytes = tail.bytes; NSUInteger cut = 0;\n'
+                    '            while (cut < tail.length && cut < 65536 && bytes[cut] != 10) cut++;\n'
+                    '            if (cut < tail.length && bytes[cut] == 10) [tail replaceBytesInRange:NSMakeRange(0, cut + 1) withBytes:NULL length:0];\n'
+                    '            NSString *marker = [NSString stringWithFormat:@"[unified-log] rotated cap=5000000 keep=2400000 dropped=%llu crash-tail-preserved\\n", sz - tail.length];\n'
+                    '            NSMutableData *out = [[marker dataUsingEncoding:NSUTF8StringEncoding] mutableCopy]; [out appendData:tail];\n'
+                    '            NSString *tmp = [log stringByAppendingString:@".rotate"];\n'
+                    '            if (![out writeToFile:tmp atomically:NO]) return;\n'
+                    '            NSFileHandle *sync = [NSFileHandle fileHandleForWritingAtPath:tmp]; [sync synchronizeFile]; [sync closeFile];\n'
+                    '            fflush(stderr);\n'
+                    '            if (rename(tmp.fileSystemRepresentation, log.fileSystemRepresentation) != 0) return;\n'
+                    '            if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
+                    '            fprintf(stderr, "[unified-log] rotation live cap=5000000 keep=2400000\\n"); fflush(stderr);\n'
                     '        }\n'
-                    '    }\n'
+                    '    };\n'
+                    '    ds_log_rotate();\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v29 overlay=29 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=6MB-keep-3MB =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v30 overlay=30 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=5000000-keep-2400000 =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
                     '            UIDevice.currentDevice.systemVersion.UTF8String,\n'
                     '            UIDevice.currentDevice.model.UTF8String);\n'
-                    '    fflush(stderr);')
+                    '    fflush(stderr);\n'
+                    '    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{ for (;;) { sleep(1); ds_log_rotate(); } });')
 
             # ---- overlay v22: safe TBDR split subset + pipeline LRU ----
             # Device proof (overlay21): gate complete, runtime_new=0,
@@ -976,6 +995,59 @@ def classic_engine(cache):
                     '        self.dsSettings.layer.cornerRadius = h / 2;\n'
                     '        [self.view bringSubviewToFront:self.dsSettings];\n'
                     '    }')
+
+            # ---- overlay v30: CoreHaptics stopped-engine guard ----
+            # Hamza v29 crash: screenshot/background resign, audio
+            # suspended, uncaught CHHapticEngine checkEngineRunning in
+            # DmRumbleChannel stop from startEngine reset block. Pinned
+            # classic haptics is unguarded (repo copy already guards, but
+            # overlay never copied it). Backport guarded/stoppedEngine:
+            # every apply/stop/pulse/delayed-stop entry catches the raise,
+            # drops dead engine/players without calling them again,
+            # backoff, next fresh effect recreates. Rumble unchanged live.
+            hap = 'dm/host/haptics_apple.m'
+            replace(hap,
+                    '@implementation DmRumbleChannel\n- (void)stop {\n',
+                    '@implementation DmRumbleChannel\n'
+                    '// haptics-guard-v30: Core Haptics raises NSException, not NSError, when a player call reaches a stopped engine (checkEngineRunning), no running state to ask, stopped handler only queued. Guard every entry; a raise drops the dead engine.\n'
+                    '- (void)guarded:(const char *)stage work:(void (^)(void))work { @try { work(); } @catch (NSException *x) { [self stoppedEngine:x stage:stage]; } }\n'
+                    '- (void)stoppedEngine:(NSException *)x stage:(const char *)stage {\n'
+                    '    if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: %s %s on a stopped engine (%s: %s)\\n", self.target.UTF8String, stage, x.name.UTF8String ?: "exception", x.reason.UTF8String ?: "no reason");\n'
+                    '    self.generation++; self.silenceGeneration++;\n'
+                    '    CHHapticEngine *dead = self.engine; self.engine = nil; self.pattern = nil; self.previous = nil; self.level = (dm_haptic_level){0, 0};\n'
+                    '    @try { dead.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { (void)reason; }; dead.resetHandler = ^{}; } @catch (NSException *ignored) { (void)ignored; }\n'
+                    '    self.failures = MIN(self.failures + 1, 4u); self.retryAfter = now() + (1u << (self.failures - 1)); dm_haptics_clear(self.player);\n'
+                    '}\n'
+                    '- (void)stop { [self guarded:"stop" work:^{ [self halt]; }]; }\n'
+                    '- (void)halt {\n')
+            replace(hap,
+                    '                [engine stopWithCompletionHandler:nil];\n',
+                    '                @try { [engine stopWithCompletionHandler:nil]; } @catch (NSException *x) { if (c && c.engine == engine) [c stoppedEngine:x stage:"stop engine"]; }\n')
+            replace(hap,
+                    '        DmRumbleChannel *c = weak; NSError *e = nil;\n'
+                    '        if (!c || c.generation != generation || c.pattern != next || c.level.intensity == 0) return;   // stopped, replaced or silent\n'
+                    '        if (![c pulse:&e]) [c failed:e stage:"pulse"];\n',
+                    '        DmRumbleChannel *c = weak;\n'
+                    '        if (!c || c.generation != generation || c.pattern != next || c.level.intensity == 0) return;\n'
+                    '        [c guarded:"pulse" work:^{ NSError *e = nil; if (![c pulse:&e]) [c failed:e stage:"pulse"]; }];\n')
+            replace(hap,
+                    '- (void)failed:(NSError *)error stage:(const char *)stage {\n'
+                    '    report(error, self.target, stage);\n'
+                    '    [self stop]; self.engine = nil;',
+                    '- (void)failed:(NSError *)error stage:(const char *)stage {   // inside guarded work; halt raise is caught there\n'
+                    '    report(error, self.target, stage);\n'
+                    '    [self halt]; self.engine = nil;')
+            replace(hap,
+                    '- (void)apply:(dm_haptic_level)level {\n'
+                    '    if ([self.target hasPrefix:@"controller"]) level.intensity = controller_level(level.intensity);',
+                    '- (void)apply:(dm_haptic_level)level { [self guarded:"apply" work:^{ [self applyLevel:level]; }]; }\n'
+                    '- (void)applyLevel:(dm_haptic_level)level {\n'
+                    '    if ([self.target hasPrefix:@"controller"]) level.intensity = controller_level(level.intensity);')
+            replace(hap,
+                    '                [self stop]; self.engine = nil;\n'
+                    '                // Without advanced players',
+                    '                [self halt]; self.engine = nil;\n'
+                    '                // Without advanced players')
 
             pairs = (
                 ('dm/gfx/tools/dmsh_legacy_atomic.py', 'dm/gfx/tools/dmsh_legacy_atomic.py'),
