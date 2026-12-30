@@ -283,7 +283,7 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
                 [g_bake_frozen_warm_skipped addObject:line];
             else [delta addObject:line];
     }
-    uint32_t progress_done = (uint32_t)(g_bake_frozen_warm_skipped.count + r_dup);
+    uint32_t progress_done = (uint32_t)r_dup;   // v27: frozen rows preload resident below, warm_worker counts each
     if (!g_bake_frozen_snapshot) {
         // v24 legacy migration: marker exact_pipelines is fill
         // recorded_unique_normed, not warm unique rows, so v23's
@@ -312,8 +312,8 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
                 g_bake_frozen_shaders - g_bake_frozen_fill - local_now;
         if (completed_warm && completed_warm < rows_in_total) {
             uint64_t excess = rows_in_total - completed_warm;
-            atomic_fetch_sub(&g_prepare_total, (uint32_t)excess);
-            progress_done = (uint32_t)completed_warm;
+            // v27 preload counts every row; total unchanged
+            progress_done = (uint32_t)r_dup;
             MLOG("[bake] frozen census legacy migration v24: marker_exact=%llu "
                  "is fill recorded_unique not warm rows; all %lu warm rows "
                  "frozen skipped-valid delta=0 feedback_excess=%llu removed "
@@ -323,7 +323,7 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
                  (unsigned long)out.count, (unsigned long long)excess,
                  (unsigned long long)g_bake_frozen_gate_total);
         } else {
-            progress_done = (uint32_t)rows_in_total;
+            progress_done = (uint32_t)r_dup;
             MLOG("[bake] frozen census legacy migration v24: all %lu warm rows "
                  "frozen skipped-valid delta=0 gate_total=%llu rows_in=%llu "
                  "(completed census never rebuilds; snapshot next launch)",
@@ -339,11 +339,11 @@ static NSMutableOrderedSet<NSString *> *dm_bake_dedupe_rows(NSMutableOrderedSet<
     atomic_fetch_add(&g_prepare_skipped, progress_done);
     MLOG("[bake] frozen census exact verify: frozen_skipped_valid=%lu truly_new=%lu "
          "duplicates_skipped=%lu snapshot=%d progress_done=%u "
-         "(completed exact rows never rebuild; only truly new exact rows build resident)",
+         "(v27 exact resident preload: census verifies, frozen exact pipelines load resident in gate, fill not rebuilt)",
          (unsigned long)g_bake_frozen_warm_skipped.count,
          (unsigned long)delta.count, (unsigned long)r_dup,
          g_bake_frozen_snapshot, progress_done);
-    return delta;
+    return out;   // v27 preload frozen exact resident; delta only counts truly new
 }
 static _Atomic uint32_t g_bake_exact_resident;
 static void dm_bake_warm_drain(void) {
@@ -1871,15 +1871,12 @@ static void dm_bake_run(void) {
             [g_bake_delta_local_rows addObject:dm_bake_normed_row(line)];
         g_bake_delta_exact_unique += delta_local.count;
         g_bake_frozen_exact_skipped += g_bake_frozen_local_skipped.count;
-        atomic_fetch_add(&g_prepare_done,
-            (uint32_t)g_bake_frozen_local_skipped.count);
-        atomic_fetch_add(&g_prepare_skipped,
-            (uint32_t)g_bake_frozen_local_skipped.count);
+        // v27: frozen local rows preload resident below; finish counts each
         MLOG("[bake] frozen census exact-local verify: frozen_skipped_valid=%lu "
              "truly_new=%lu snapshot=%d",
              (unsigned long)g_bake_frozen_local_skipped.count,
              (unsigned long)delta_local.count, g_bake_frozen_snapshot);
-        exact_local = delta_local;
+        // v27 keep all exact_local resident preload (delta_local counts truly new)
     } else {
         g_bake_frozen_local_skipped = [NSMutableArray array];
         g_bake_delta_local_rows = [NSMutableArray array];
