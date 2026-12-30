@@ -66,7 +66,7 @@ jobs:
       - name: build slim IPA
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          printf 'DM_PRESENT_HZ=60\nDM_DS_FPS=60\nDM_DS_TOUCH=1\nDM_DS_LOG=1\nDM_DS_CAM_SENS=1.8\nDM_DS_CAM_K=1800\nDM_DS_PRIM=1\nDM_DS_TBDR_SAFE=0\nDM_DS_PSO_CAP=18432\n' >> "$RUNNER_TEMP/inputs/env.txt"
+          printf 'DM_PRESENT_HZ=60\nDM_DS_FPS=60\nDM_DS_TOUCH=1\nDM_DS_LOG=1\nDM_DS_CAM_SENS=1.8\nDM_DS_CAM_K=1800\nDM_DS_PRIM=1\nDM_DS_TBDR_SAFE=1\nDM_DS_PSO_CAP=18432\n' >> "$RUNNER_TEMP/inputs/env.txt"
           cat "$RUNNER_TEMP/inputs/env.txt"
           cd "$ENGINE/dm/ios"
           GAME="$GAME" W="$RUNNER_TEMP/work" \
