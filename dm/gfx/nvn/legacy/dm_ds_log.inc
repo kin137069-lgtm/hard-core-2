@@ -51,7 +51,16 @@ static uint64_t ds_w_pso_sync_ns, ds_w_pso_taken_ns;
 static uint64_t ds_w_alpha_ref_ops, ds_w_alpha_miss_hist[9];
 static float ds_w_alpha_ref_last, ds_w_alpha_ref_min, ds_w_alpha_ref_max;
 static uint64_t ds_w_ao_n, ds_w_ao_imgw, ds_w_ao_wrote, ds_w_ao_dc, ds_w_ao_store;
-static uint64_t ds_w3_pass_a2c, ds_w3_pass_a2c_ms, ds_w3_pass_a2c_dither;
+// v32 compact archive-bypass counters only (no samples, appended to the
+// existing 300-frame ds-watch2 line; texture class still unproven, no
+// texture behaviour change): 0 fn_u 1 dual 2 fn_p 3 nonpoint
+// 4 fsfn/merged 5 stageless 6 quarantined 7 runtime variant 8 archive-dead.
+static _Atomic uint64_t ds_bypass_cls[9];
+static void dm_ds_bypass_note(int cls) {
+    if (cls >= 0 && cls < 9) atomic_fetch_add(&ds_bypass_cls[cls], 1);
+}
+extern _Atomic uint64_t g_ds_fill_kicked, g_ds_fill_skipped, g_ds_fill_done;
+extern _Atomic uint32_t g_ds_fill_resident;
 typedef struct { uint64_t sig, n, bytes; uint32_t tw, th, c0, df, sf, samples; int mode, natt, nload; } ds_w_pass_ent;
 static ds_w_pass_ent ds_w_pass_tab[32];
 static void dm_ds_watch_pass(unsigned tw, unsigned th, const uint32_t cfmt[8],
@@ -100,125 +109,12 @@ static void dm_ds_watch_alpha_miss(unsigned func, const char *fs) {
         MLOG("[ds-watch2] alpha delivered fs=%s func=%u ref=%.4f ref_ops=%llu applied=0 (v28 alpha undone)",
              fs ?: "-", func, ds_w_alpha_ref_last, (unsigned long long)ds_w_alpha_ref_ops);
 }
-static void dm_ds_watch_a2c(int a2c, int a2c_dither, unsigned samples) {
-    // S is not in scope at pass-begin; count actual PSO-key a2c.
-    if (a2c) { ds_w3_pass_a2c++; if (samples > 1) ds_w3_pass_a2c_ms++; }
-    if (a2c_dither) ds_w3_pass_a2c_dither++;
-}
 static void dm_ds_store_note(int idx, int depth, int imgw, int wrote, int dontcare) {
     ds_w_ao_n++; ds_w_ao_imgw += !!imgw; ds_w_ao_wrote += !!wrote;
     if (dontcare) ds_w_ao_dc++; else ds_w_ao_store++;
     static int n;
     if (n++ < 8) MLOG("[ds-black] store decision idx=%d depth=%d prim_emu=1 imgw=%d raster_wrote=%d store=%s",
                       idx, depth, imgw, wrote, dontcare ? "DontCare" : "Store");
-}
-// v31 watcher only (texture class unproven, green smeared wall =
-// deep-mip/collapsed-UV signature, dotted checker = AO/dither):
-// counters + capped samples, NO texture behaviour change. View
-// base_level/nlevels were never logged (legacy tex_by_id does not
-// clamp l0+nl to base levels), sampler lod_bias is dropped in
-// samp_by_id and was never logged, AO prim-emu DontCare never fires
-// because wrote=chmask||cmask, attachment==AO image was unproven
-// (serials not logged), a2c per pass was not logged.
-static uint64_t ds_w3_view_n, ds_w3_view_base_gt0, ds_w3_view_nl_lt,
-    ds_w3_view_nl_over, ds_w3_view_cube_mod6, ds_w3_view_flags,
-    ds_w3_view_stride, ds_w3_view_set_levels, ds_w3_view_set_layers,
-    ds_w3_view_set_format, ds_w3_view_set_target, ds_w3_view_fail,
-    ds_w3_view_need_sw;
-static void dm_ds_watch_view(int tid, uint64_t serial, int fmt,
-        unsigned w, unsigned h, unsigned depth, unsigned levels,
-        int target, int flags, unsigned stride, int pkg, unsigned swz,
-        int has_v, unsigned v_base, unsigned v_nlevels,
-        unsigned v_min_layer, unsigned v_nlayers, unsigned v_format,
-        unsigned v_target, unsigned base_w, unsigned base_h,
-        unsigned base_levels, unsigned base_array, unsigned base_pf,
-        unsigned base_type, unsigned l0, unsigned nl, unsigned s0,
-        unsigned ns, unsigned tt, unsigned pf, int need_sw, int view_ok) {
-    ds_w3_view_n++;
-    int over = l0 + nl > base_levels;
-    int cube_mod = (tt == 5 || tt == 6) && ns % 6 != 0;   // MTLTextureTypeCube/CubeArray
-    if (l0 > 0) ds_w3_view_base_gt0++;
-    if (nl < base_levels) ds_w3_view_nl_lt++;
-    if (over) ds_w3_view_nl_over++;
-    if (cube_mod) ds_w3_view_cube_mod6++;
-    if (flags) ds_w3_view_flags++;
-    if (stride) ds_w3_view_stride++;
-    if (has_v && v_nlevels) ds_w3_view_set_levels++;
-    if (has_v && v_nlayers) ds_w3_view_set_layers++;
-    if (has_v && v_format) ds_w3_view_set_format++;
-    if (has_v && v_target) ds_w3_view_set_target++;
-    if (!view_ok) ds_w3_view_fail++;
-    if (need_sw) ds_w3_view_need_sw++;
-    static int samples, bad_samples;
-    if ((samples++ < 24) || ((over || cube_mod || !view_ok) && bad_samples++ < 24))
-        MLOG("[ds-watch3] view tid=%d ser=%llu fmt=%#x dims=%ux%ux%u levels=%u target=%d flags=%#x stride=%u pkg=%d swz=%#x "
-             "has_v=%d v_base=%u v_nlevels=%u v_min_layer=%u v_nlayers=%u v_format=%#x v_target=%u "
-             "base=%ux%u base_levels=%u base_array=%u base_pf=%u base_type=%u l0=%u nl=%u s0=%u ns=%u tt=%u pf=%u need_sw=%d ok=%d over=%d cube_mod6=%d",
-             tid, (unsigned long long)serial, fmt, w, h, depth, levels,
-             target, flags, stride, pkg, swz, has_v, v_base, v_nlevels,
-             v_min_layer, v_nlayers, v_format, v_target, base_w, base_h,
-             base_levels, base_array, base_pf, base_type, l0, nl, s0, ns,
-             tt, pf, need_sw, view_ok, over, cube_mod);
-}
-static uint64_t ds_w3_samp_n, ds_w3_samp_bias, ds_w3_samp_lodmin,
-    ds_w3_samp_aniso, ds_w3_samp_cmp, ds_w3_samp_reduction;
-static void dm_ds_watch_sampler(int sid, int minf, int magf,
-        int ws, int wt, int wr, float lod_min, float lod_max,
-        float lod_bias, float aniso, int cmp_mode, int reduction,
-        float border0) {
-    ds_w3_samp_n++;
-    if (lod_bias != 0) ds_w3_samp_bias++;
-    if (lod_min > 0) ds_w3_samp_lodmin++;
-    if (aniso > 1) ds_w3_samp_aniso++;
-    if (cmp_mode) ds_w3_samp_cmp++;
-    if (reduction) ds_w3_samp_reduction++;
-    static int samples;
-    if (samples++ < 24 || (lod_bias != 0 && samples < 48))
-        MLOG("[ds-watch3] sampler sid=%d minf=%d magf=%d wrap=%d/%d/%d lod_min=%.3f lod_max=%.3f lod_bias=%.3f applied_bias=0 aniso=%.1f cmp=%d reduction=%d border0=%.3f (lod_bias dropped in samp_by_id, watcher only)",
-             sid, minf, magf, ws, wt, wr, lod_min, lod_max, lod_bias,
-             aniso, cmp_mode, reduction, border0);
-}
-static uint64_t ds_w3_prim_n, ds_w3_prim_att_eq_img,
-    ds_w3_prim_att_eq_img_layer, ds_w3_prim_imgw, ds_w3_prim_wrote;
-static void dm_ds_watch_prim(uint64_t att_ser, unsigned att_lv,
-        unsigned att_sl, int att_idx, int att_depth,
-        uint64_t img_ser, int img_tid, unsigned img_layer,
-        unsigned chmask, unsigned cmask, int load, int imgw, int wrote) {
-    ds_w3_prim_n++;
-    int eq = att_ser && att_ser == img_ser;
-    if (eq) ds_w3_prim_att_eq_img++;
-    if (eq && att_sl == img_layer) ds_w3_prim_att_eq_img_layer++;
-    if (imgw) ds_w3_prim_imgw++;
-    if (wrote) ds_w3_prim_wrote++;
-    static int samples;
-    if (samples++ < 16)
-        MLOG("[ds-watch3] prim-emu att_ser=%llu att_lv=%u att_sl=%u idx=%d depth=%d img_ser=%llu img_tid=%d img_layer=%u att_eq_img=%d chmask=%#x cmask=%#x load=%d imgw=%d wrote=%d (DontCare needs imgw && !wrote)",
-             (unsigned long long)att_ser, att_lv, att_sl, att_idx, att_depth,
-             (unsigned long long)img_ser, img_tid, img_layer, eq,
-             chmask, cmask, load, imgw, wrote);
-}
-// Predictive-compile counters only (v31): no behaviour change.
-static _Atomic uint64_t ds_pred_pend_full, ds_pred_scan_trunc,
-    ds_pred_harvested, ds_pred_expired_untaken, ds_pred_taken_wait_n,
-    ds_pred_taken_wait_ns, ds_pred_sync_reason[8];
-static void dm_ds_pred_note(int kind, uint64_t ns) {
-    // kind: 0 pend_full 1 scan_truncated 2 harvested 3 expired_untaken
-    //       4 taken_wait(ns) 10+reason sync compile reason
-    if (kind == 0) atomic_fetch_add(&ds_pred_pend_full, 1);
-    else if (kind == 1) atomic_fetch_add(&ds_pred_scan_trunc, 1);
-    else if (kind == 2) atomic_fetch_add(&ds_pred_harvested, 1);
-    else if (kind == 3) atomic_fetch_add(&ds_pred_expired_untaken, 1);
-    else if (kind == 4) { atomic_fetch_add(&ds_pred_taken_wait_n, 1);
-                          atomic_fetch_add(&ds_pred_taken_wait_ns, ns); }
-    else if (kind >= 10 && kind < 18)
-        atomic_fetch_add(&ds_pred_sync_reason[kind - 10], 1);
-}
-// Archive bypass by variant class (v31 counters only).
-// 0 fn_u 1 dual 2 fn_p 3 nonpoint 4 fsfn/merged 5 tf/stageless
-// 6 quarantined 7 runtime variant-fn (pso_build) 8 archive-dead
-static _Atomic uint64_t ds_bypass_cls[9];
-static void dm_ds_bypass_note(int cls) {
-    if (cls >= 0 && cls < 9) atomic_fetch_add(&ds_bypass_cls[cls], 1);
 }
 
 static int dm_ds_log_on(void) {
@@ -487,7 +383,9 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
       MLOG("[ds-watch2] frame=%llu pass d=%llu sig_top_n=%llu att_bytes_per_pass=%.0f "
            "pso sync=%llu/%.1fms taken=%llu/%.1fms kicked=%llu lmap=%llu variant=%llu fail=%llu "
            "alpha ref_ops=%llu ref=%.4f min=%.4f max=%.4f miss_hist=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu applied=0 "
-           "ao d=%llu imgw=%llu wrote=%llu dontcare=%llu store=%llu",
+           "ao d=%llu imgw=%llu wrote=%llu dontcare=%llu store=%llu "
+           "bypass fn_u=%llu dual=%llu fn_p=%llu nonpoint=%llu fsfn=%llu stageless=%llu quar=%llu runtime_variant=%llu archive_dead=%llu "
+           "fill kicked=%llu skipped=%llu done=%llu resident=%u",
            frame, (unsigned long long)(ds_w_pass_n - pp),
            (unsigned long long)ds_w_pass_tab[0].n,
            ds_w_pass_n ? (double)ds_w_pass_bytes / (double)ds_w_pass_n : 0,
@@ -505,46 +403,7 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
            (unsigned long long)ds_w_alpha_miss_hist[8],
            (unsigned long long)(ds_w_ao_n - pao), (unsigned long long)ds_w_ao_imgw,
            (unsigned long long)ds_w_ao_wrote, (unsigned long long)ds_w_ao_dc,
-           (unsigned long long)ds_w_ao_store);
-      pp = ds_w_pass_n; psync = ds_w_pso_sync; ptaken = ds_w_pso_taken;
-      pkick = ds_w_pso_kicked; pao = ds_w_ao_n; }
-    { nvn_cache_status acs; nvn_cache_snapshot(&acs);
-      MLOG("[ds-watch3] frame=%llu view n=%llu base_gt0=%llu nl_lt_levels=%llu nl_over=%llu cube_mod6=%llu flags=%llu stride=%llu set_levels=%llu set_layers=%llu set_format=%llu set_target=%llu fail=%llu need_sw=%llu "
-           "sampler n=%llu bias_ne0=%llu lodmin_gt0=%llu aniso_gt1=%llu cmp=%llu reduction=%llu "
-           "prim n=%llu att_eq_img=%llu att_eq_img_layer=%llu imgw=%llu wrote=%llu "
-           "a2c_keyfill=%llu a2c_ms=%llu a2c_dither=%llu "
-           "pred pend_full=%llu scan_truncated=%llu harvested=%llu expired_untaken=%llu taken_wait=%llu/%.1fms sync_reason lmap=%llu variant=%llu pend_miss=%llu pend_failed=%llu parallel_off=%llu already_predicted=%llu other=%llu "
-           "bypass fn_u=%llu dual=%llu fn_p=%llu nonpoint=%llu fsfn_merged=%llu tf_stageless=%llu quarantined=%llu runtime_variant=%llu archive_dead=%llu "
-           "archive_bypass_cls no_archive=%llu fn_const=%llu specialized_oldos=%llu add_failed=%llu",
-           frame,
-           (unsigned long long)ds_w3_view_n, (unsigned long long)ds_w3_view_base_gt0,
-           (unsigned long long)ds_w3_view_nl_lt, (unsigned long long)ds_w3_view_nl_over,
-           (unsigned long long)ds_w3_view_cube_mod6, (unsigned long long)ds_w3_view_flags,
-           (unsigned long long)ds_w3_view_stride, (unsigned long long)ds_w3_view_set_levels,
-           (unsigned long long)ds_w3_view_set_layers, (unsigned long long)ds_w3_view_set_format,
-           (unsigned long long)ds_w3_view_set_target, (unsigned long long)ds_w3_view_fail,
-           (unsigned long long)ds_w3_view_need_sw,
-           (unsigned long long)ds_w3_samp_n, (unsigned long long)ds_w3_samp_bias,
-           (unsigned long long)ds_w3_samp_lodmin, (unsigned long long)ds_w3_samp_aniso,
-           (unsigned long long)ds_w3_samp_cmp, (unsigned long long)ds_w3_samp_reduction,
-           (unsigned long long)ds_w3_prim_n, (unsigned long long)ds_w3_prim_att_eq_img,
-           (unsigned long long)ds_w3_prim_att_eq_img_layer, (unsigned long long)ds_w3_prim_imgw,
-           (unsigned long long)ds_w3_prim_wrote,
-           (unsigned long long)ds_w3_pass_a2c, (unsigned long long)ds_w3_pass_a2c_ms,
-           (unsigned long long)ds_w3_pass_a2c_dither,
-           (unsigned long long)atomic_load(&ds_pred_pend_full),
-           (unsigned long long)atomic_load(&ds_pred_scan_trunc),
-           (unsigned long long)atomic_load(&ds_pred_harvested),
-           (unsigned long long)atomic_load(&ds_pred_expired_untaken),
-           (unsigned long long)atomic_load(&ds_pred_taken_wait_n),
-           atomic_load(&ds_pred_taken_wait_ns) / 1e6,
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[0]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[1]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[2]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[3]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[4]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[5]),
-           (unsigned long long)atomic_load(&ds_pred_sync_reason[6]),
+           (unsigned long long)ds_w_ao_store,
            (unsigned long long)atomic_load(&ds_bypass_cls[0]),
            (unsigned long long)atomic_load(&ds_bypass_cls[1]),
            (unsigned long long)atomic_load(&ds_bypass_cls[2]),
@@ -554,8 +413,12 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
            (unsigned long long)atomic_load(&ds_bypass_cls[6]),
            (unsigned long long)atomic_load(&ds_bypass_cls[7]),
            (unsigned long long)atomic_load(&ds_bypass_cls[8]),
-           (unsigned long long)acs.bypass_cls[0], (unsigned long long)acs.bypass_cls[1],
-           (unsigned long long)acs.bypass_cls[2], (unsigned long long)acs.bypass_cls[3]); }
+           (unsigned long long)atomic_load(&g_ds_fill_kicked),
+           (unsigned long long)atomic_load(&g_ds_fill_skipped),
+           (unsigned long long)atomic_load(&g_ds_fill_done),
+           atomic_load(&g_ds_fill_resident));
+      pp = ds_w_pass_n; psync = ds_w_pso_sync; ptaken = ds_w_pso_taken;
+      pkick = ds_w_pso_kicked; pao = ds_w_ao_n; }
     ds_prev_bc = bc_mb; ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;
     ds_prev_hit = cs.hits; ds_prev_miss = cs.misses; ds_prev_added = cs.added;
     ds_prev_samples = samples; ds_prev_presses = presses; ds_prev_drags = drags;
