@@ -59,8 +59,7 @@ static _Atomic uint64_t ds_bypass_cls[9];
 static void dm_ds_bypass_note(int cls) {
     if (cls >= 0 && cls < 9) atomic_fetch_add(&ds_bypass_cls[cls], 1);
 }
-extern _Atomic uint64_t g_ds_fill_kicked, g_ds_fill_skipped, g_ds_fill_done;
-extern _Atomic uint32_t g_ds_fill_resident;
+extern _Atomic uint64_t g_ds_flush_deferred;   // v33, dm_bake.inc
 typedef struct { uint64_t sig, n, bytes; uint32_t tw, th, c0, df, sf, samples; int mode, natt, nload; } ds_w_pass_ent;
 static ds_w_pass_ent ds_w_pass_tab[32];
 static void dm_ds_watch_pass(unsigned tw, unsigned th, const uint32_t cfmt[8],
@@ -385,7 +384,7 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
            "alpha ref_ops=%llu ref=%.4f min=%.4f max=%.4f miss_hist=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu applied=0 "
            "ao d=%llu imgw=%llu wrote=%llu dontcare=%llu store=%llu "
            "bypass fn_u=%llu dual=%llu fn_p=%llu nonpoint=%llu fsfn=%llu stageless=%llu quar=%llu runtime_variant=%llu archive_dead=%llu "
-           "fill kicked=%llu skipped=%llu done=%llu resident=%u",
+           "archive_flush_deferred=%llu",
            frame, (unsigned long long)(ds_w_pass_n - pp),
            (unsigned long long)ds_w_pass_tab[0].n,
            ds_w_pass_n ? (double)ds_w_pass_bytes / (double)ds_w_pass_n : 0,
@@ -413,10 +412,7 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
            (unsigned long long)atomic_load(&ds_bypass_cls[6]),
            (unsigned long long)atomic_load(&ds_bypass_cls[7]),
            (unsigned long long)atomic_load(&ds_bypass_cls[8]),
-           (unsigned long long)atomic_load(&g_ds_fill_kicked),
-           (unsigned long long)atomic_load(&g_ds_fill_skipped),
-           (unsigned long long)atomic_load(&g_ds_fill_done),
-           atomic_load(&g_ds_fill_resident));
+           (unsigned long long)atomic_load(&g_ds_flush_deferred));
       pp = ds_w_pass_n; psync = ds_w_pso_sync; ptaken = ds_w_pso_taken;
       pkick = ds_w_pso_kicked; pao = ds_w_ao_n; }
     ds_prev_bc = bc_mb; ds_prev_pso_n = g_bp_pso_n; ds_prev_pso_ns = g_bp_pso_ns;

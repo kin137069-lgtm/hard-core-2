@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 32
+OVERLAY_VERSION = 33
 
 
 def say(message):
@@ -160,7 +160,7 @@ def classic_engine(cache):
                     'static void dm_bake_warm_drain(void);\n'
                     'static void dm_bake_ram_log(unsigned long long frame);\n'
                     'static void dm_bake_suspend_flush(void);\n'
-                    'void dm_bake_fill_tick(void);   // v32 recorded-row fill, mtl_sub_begin\n')
+                    '')
             replace(legacy_renderer,
                     'static void warm_worker(NSArray<NSString *> *paths) {',
                     '#include "dm_bake.inc"\n'
@@ -297,11 +297,35 @@ def classic_engine(cache):
                     '    archive = fresh; cache_generation++;\n',
                     '    if (attr && [attr fileSize] > 0) { NSString *prev = [cache_file stringByAppendingFormat:@".prev-%d", cache_generation]; [NSFileManager.defaultManager removeItemAtPath:prev error:nil]; [NSFileManager.defaultManager moveItemAtPath:cache_file toPath:prev error:nil]; PCLOG("fresh generation preserved previous archive file=%s size=%llu", prev.UTF8String, (unsigned long long)[attr fileSize]); }\n'
                     '    archive = fresh; cache_generation++;\n')
-            # v32 recorded-row fill tick on the submit thread.
-            replace(legacy_renderer,
-                    '    warm_claim();\n    if (g_cb) MDIE("提交重入");',
-                    '    warm_claim();\n    dm_bake_fill_tick();   // v32 recorded-row fill, submit thread\n'
-                    '    if (g_cb) MDIE("提交重入");')
+            # v33: v32 runtime fill tick undone exactly (no submit-thread
+            # fill call); archive flush deferred to suspend/gate-end.
+            # v33 sweep, same class: the pinned cache also serializes the
+            # whole archive 30s after any add (schedule_save_locked, utility
+            # queue) while holding cache_mu, so runtime PSO lookups/adds
+            # stall behind it. Defer that save to suspend/gate-end too;
+            # DM_BAKE=0 dev A/B keeps the stock scheduled save exactly.
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'static void schedule_save_locked(void) {\n'
+                    '    if (save_scheduled || !archive || stats.write_failed) return;\n'
+                    '    save_scheduled = 1;\n'
+                    '    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{\n'
+                    '        nvn_cache_flush();\n'
+                    '        pthread_mutex_lock(&cache_mu); save_scheduled = 0; pthread_mutex_unlock(&cache_mu);\n'
+                    '    });\n'
+                    '}',
+                    'static void schedule_save_locked(void) {\n'
+                    '    if (save_scheduled || !archive || stats.write_failed) return;\n'
+                    '    const char *bake = getenv("DM_BAKE");\n'
+                    '    if (!bake || strcmp(bake, "0")) {   // v33: no runtime archive serialize\n'
+                    '        static int noted; if (!noted) { noted = 1; PCLOG("archive save deferred to suspend/gate-end (v33 no runtime flush)"); }\n'
+                    '        return;\n'
+                    '    }\n'
+                    '    save_scheduled = 1;\n'
+                    '    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{\n'
+                    '        nvn_cache_flush();\n'
+                    '        pthread_mutex_lock(&cache_mu); save_scheduled = 0; pthread_mutex_unlock(&cache_mu);\n'
+                    '    });\n'
+                    '}')
             replace(legacy_renderer,
                     'void mtl_drain(void) { pso_learning_drain_timeout(100);',
                     'void mtl_drain(void) { dm_bake_suspend_flush(); pso_learning_drain_timeout(100);')
@@ -773,7 +797,7 @@ def classic_engine(cache):
                     '    ds_log_rotate();\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v32 overlay=32 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=2000000-keep-1000000 =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v33 overlay=33 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=2000000-keep-1000000 =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'

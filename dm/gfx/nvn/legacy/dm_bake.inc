@@ -128,9 +128,10 @@
 // rest of the gate builds direct+resident and runtime recording +
 // resident claim carry persistence until the next launch.
 // Runtime exact pipelines keep recording (pso_user_record is a stub in
-// the pinned engine): poll g_pso, persist rows atomically; the archive
-// also flushes on the periodic RAM cadence when added>saved and on
-// mtl_drain (suspend hook, overlay-wired).
+// the pinned engine): poll g_pso, persist rows atomically. The archive
+// NEVER flushes on the runtime/frame path (v33: whole-archive serialize
+// on the submit thread cost 49.3s over 75 flushes in the v32 session);
+// runtime adds defer to mtl_drain suspend / gate-end flush only.
 //
 #include <sys/sysctl.h>
 // Resume: Documents/dm_bake_checkpoint.tsv (beside DM_SAVE, never inside
@@ -201,15 +202,29 @@ static void dm_ds_bypass_note(int cls);   // dm_ds_log.inc counters
 static void dm_bake_record_poll(unsigned long long frame, int force);
 static int dm_bake_archive_flush(const char *why);
 static _Atomic int g_bake_gate_done, g_bake_archive_dead, g_bake_archive_verified;
+_Atomic uint64_t g_ds_flush_deferred;   // v33 cheap counter, ds-watch2 line
 static void dm_bake_ram_log(unsigned long long frame) {
     // Recording poll first (own throttle/thread check inside); the RAM
     // line itself is throttled so the 60-frame cadence from
     // dm_ds_log_frame does not flood the log.
     dm_bake_record_poll(frame, 0);
+    // v33 ROOT fix: never serialize the whole archive on the runtime/
+    // frame path. v32 proof: this call flushed synchronously whenever
+    // added>saved (75 flushes, 49,342ms, max 1,833ms in 178s) and made
+    // lag worse than v30. Runtime adds stay in the in-memory archive
+    // and persist at suspend (dm_bake_suspend_flush, verified) or the
+    // next gate-end; recorded rows persist via the record poll above,
+    // so a kill without suspend only re-derives archive adds next gate.
     if (atomic_load(&g_bake_armed) && atomic_load(&g_bake_gate_done) &&
         !atomic_load(&g_bake_archive_dead)) {
         nvn_cache_status cs; nvn_cache_snapshot(&cs);
-        if (cs.added > cs.saved) dm_bake_archive_flush("runtime");
+        if (cs.added > cs.saved) {
+            atomic_fetch_add(&g_ds_flush_deferred, 1);
+            static _Atomic int noted;
+            if (!atomic_exchange(&noted, 1))
+                MLOG("[bake] archive flush deferred runtime->suspend/gate-end added=%llu saved=%llu (v33 no runtime flush; serialize stalls submit thread)",
+                     (unsigned long long)cs.added, (unsigned long long)cs.saved);
+        }
     }
     static _Atomic unsigned long long last_ram_frame;
     unsigned long long last = atomic_load(&last_ram_frame);
@@ -852,8 +867,12 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
             [NSString stringWithFormat:@"vs=%s fs=%s added=%llu",
              vs->key, fs ? fs->key : "-", (unsigned long long)after.added]);
         static _Atomic uint32_t since_flush;
-        if (atomic_fetch_add(&since_flush, 1) % 128 == 127)   // v21: serialize is O(archive size); 8-add flush cost 11-22s each
-            dm_bake_archive_flush("exact-batch8");
+        if (atomic_fetch_add(&since_flush, 1) % 128 == 127) {   // v21: serialize is O(archive size); 8-add flush cost 11-22s each
+            // v33: batch flush is gate-phase only (quarantine/watermark
+            // during the bake); never on a runtime/frame path.
+            if (!atomic_load(&g_bake_gate_done)) dm_bake_archive_flush("exact-batch8");
+            else atomic_fetch_add(&g_ds_flush_deferred, 1);
+        }
     }
     return ps;
 }
@@ -1054,96 +1073,13 @@ static void dm_bake_record_poll(unsigned long long frame, int force) {
     }
 }
 
-// ---- v32 recorded-row fill (proven sink, another way) ----
-// v30 log proof: frozen gate materialises nothing (g_pso=0,
-// resident_claimed=0), archive loaded=1 yet added=0/hits=0 at runtime
-// (variant descriptors bypass capture), sync PSO compile 11.4s +
-// taken-wait 2.6s in one gameplay session, resident 610/6144. The
-// recorded exact rows are the exact future keys; compile them ahead
-// through the EXISTING predictive pend queue (pso_pend_kick/harvest,
-// same descriptor as a sync compile), paced on the submit thread:
-// 2 kicks per 500ms from the most-recent recorded row backwards,
-// harvest completed fills every submission, resident cap 6144-256,
-// footprint/thermal guards, quarantined/merged/fz rows skipped.
-// No new file, no worker threads, no touch tracking. DM_DS_FILL=0 off.
-_Atomic uint64_t g_ds_fill_kicked, g_ds_fill_skipped, g_ds_fill_done;
-_Atomic uint32_t g_ds_fill_resident;
-static int ds_pso_cap(void);
-void dm_bake_fill_tick(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_DS_FILL");
-        on = !(e && !strcmp(e, "0")); }
-    if (!on || !atomic_load(&g_bake_armed) ||
-        !atomic_load(&g_bake_gate_done)) return;
-    pso_pend_harvest();   // claim completed fills resident, submit thread
-    atomic_store(&g_ds_fill_resident, g_pso.n);
-    static NSArray<NSString *> *rows;
-    static NSInteger cursor;
-    static uint64_t last_ns;
-    if (!rows) {
-        if (!g_rec_loaded || !g_rec_user_rows.count) return;
-        rows = g_rec_user_rows.array;
-        cursor = (NSInteger)rows.count - 1;
-        MLOG("[ds-fill] recorded-row fill start rows=%lu pace=2/500ms "
-             "resident=%u cap=%d (existing pend queue, most-recent first, "
-             "quarantined/merged/fz skipped, DM_DS_FILL=0 off)",
-             (unsigned long)rows.count, g_pso.n, ds_pso_cap());
-    }
-    if (cursor < 0) {
-        if (!atomic_exchange(&g_ds_fill_done, 1))
-            MLOG("[ds-fill] recorded-row fill done kicked=%llu skipped=%llu "
-                 "resident=%u cap=%d footprint=%lluMB",
-                 (unsigned long long)atomic_load(&g_ds_fill_kicked),
-                 (unsigned long long)atomic_load(&g_ds_fill_skipped),
-                 g_pso.n, ds_pso_cap(),
-                 (unsigned long long)(dm_bake_footprint() >> 20));
-        return;
-    }
-    uint64_t now = bp_now();
-    if (last_ns && now - last_ns < 500000000ull) return;
-    int cap = ds_pso_cap();
-    if (cap > 0 && (int)g_pso.n >= cap - 256) return;
-    if (dm_bake_footprint() > (1650ull << 20)) return;
-    if (NSProcessInfo.processInfo.thermalState >= 2) return;
-    last_ns = now;
-    int kicked = 0, examined = 0;
-    while (cursor >= 0 && kicked < 2 && examined < 64) {
-        NSString *line = rows[cursor--];
-        examined++;
-        NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-        pso_skey sk;
-        if (c.count < 2 || ![c[0] isEqualToString:@"R"] ||
-            pso_skey_parse(c[1].UTF8String, &sk) || sk.merged || sk.fz ||
-            [g_bake_quarantine containsObject:
-                [@"R:" stringByAppendingString:c[1]]]) {
-            atomic_fetch_add(&g_ds_fill_skipped, 1); continue;
-        }
-        NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
-        NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
-        NvShader *vs = vkey.length ? shader_get(vkey, sk.vs_stage) : nil;
-        NvShader *fs = fkey.length ? shader_get(fkey, sk.fs_stage) : nil;
-        if (!vs || (fkey.length && !fs)) {
-            atomic_fetch_add(&g_ds_fill_skipped, 1); continue;
-        }
-        pso_key k = sk.k;
-        k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs;
-        k.fsfn = NULL;
-        if (hm_get_id(&g_pso, &k)) {
-            atomic_fetch_add(&g_ds_fill_skipped, 1); continue;
-        }
-        pso_pend_kick(&k, vs, fs);
-        kicked++;
-        uint64_t total = atomic_fetch_add(&g_ds_fill_kicked, 1) + 1;
-        if (total % 512 == 0)
-            MLOG("[ds-fill] kicked=%llu skipped=%llu cursor=%ld/%lu "
-                 "resident=%u footprint=%lluMB thermal=%ld",
-                 (unsigned long long)total,
-                 (unsigned long long)atomic_load(&g_ds_fill_skipped),
-                 (long)cursor, (unsigned long)rows.count, g_pso.n,
-                 (unsigned long long)(dm_bake_footprint() >> 20),
-                 (long)NSProcessInfo.processInfo.thermalState);
-    }
-}
+// v33: the v32 runtime fill is undone exactly (function, submit-thread
+// call, counters, watch fields). It made lag worse than v30 (7/3fps,
+// 64 longframes >300ms): its plain recorded rows created archive adds,
+// and the runtime flush then serialized the whole archive synchronously
+// on the submit thread. Fill benefit was unproven because that flush
+// masked it; per red line, undo it and fix the flush root another way
+// (defer to suspend/gate-end, above). No texture behaviour change.
 
 typedef struct {
     NSMutableSet<NSString *> *done_ok, *done_fail, *done_trusted;
