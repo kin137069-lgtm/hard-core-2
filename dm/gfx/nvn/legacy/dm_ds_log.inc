@@ -56,10 +56,7 @@ typedef struct { uint64_t sig, n, bytes; uint32_t tw, th, c0, df, sf, samples; i
 static ds_w_pass_ent ds_w_pass_tab[32];
 static void dm_ds_watch_pass(unsigned tw, unsigned th, const uint32_t cfmt[8],
                              uint32_t df, uint32_t sf, uint32_t samples,
-                             int mode, int natt, int nload, uint64_t bytes,
-                             int a2c, int a2c_dither) {
-    if (a2c) { ds_w3_pass_a2c++; if (samples > 1) ds_w3_pass_a2c_ms++; }
-    if (a2c_dither) ds_w3_pass_a2c_dither++;
+                             int mode, int natt, int nload, uint64_t bytes) {
     uint64_t sig = 1469598103934665603ull;
     uint32_t v[13] = {tw, th, cfmt[0], cfmt[1], cfmt[2], cfmt[3], cfmt[4], cfmt[5], cfmt[6], cfmt[7], df, sf, samples};
     for (int i = 0; i < 13; i++) { sig ^= v[i] + (uint64_t)mode * 131 + (uint64_t)natt * 17 + (uint64_t)nload; sig *= 1099511628211ull; }
@@ -102,6 +99,11 @@ static void dm_ds_watch_alpha_miss(unsigned func, const char *fs) {
     if (func && func != 8 && samples_logged++ < 16)
         MLOG("[ds-watch2] alpha delivered fs=%s func=%u ref=%.4f ref_ops=%llu applied=0 (v28 alpha undone)",
              fs ?: "-", func, ds_w_alpha_ref_last, (unsigned long long)ds_w_alpha_ref_ops);
+}
+static void dm_ds_watch_a2c(int a2c, int a2c_dither, unsigned samples) {
+    // S is not in scope at pass-begin; count actual PSO-key a2c.
+    if (a2c) { ds_w3_pass_a2c++; if (samples > 1) ds_w3_pass_a2c_ms++; }
+    if (a2c_dither) ds_w3_pass_a2c_dither++;
 }
 static void dm_ds_store_note(int idx, int depth, int imgw, int wrote, int dontcare) {
     ds_w_ao_n++; ds_w_ao_imgw += !!imgw; ds_w_ao_wrote += !!wrote;
@@ -510,7 +512,7 @@ static void dm_ds_log_stat(unsigned long long frame, unsigned long long rss_mb) 
       MLOG("[ds-watch3] frame=%llu view n=%llu base_gt0=%llu nl_lt_levels=%llu nl_over=%llu cube_mod6=%llu flags=%llu stride=%llu set_levels=%llu set_layers=%llu set_format=%llu set_target=%llu fail=%llu need_sw=%llu "
            "sampler n=%llu bias_ne0=%llu lodmin_gt0=%llu aniso_gt1=%llu cmp=%llu reduction=%llu "
            "prim n=%llu att_eq_img=%llu att_eq_img_layer=%llu imgw=%llu wrote=%llu "
-           "pass_a2c=%llu a2c_ms=%llu a2c_dither=%llu "
+           "a2c_keyfill=%llu a2c_ms=%llu a2c_dither=%llu "
            "pred pend_full=%llu scan_truncated=%llu harvested=%llu expired_untaken=%llu taken_wait=%llu/%.1fms sync_reason lmap=%llu variant=%llu pend_miss=%llu pend_failed=%llu parallel_off=%llu already_predicted=%llu other=%llu "
            "bypass fn_u=%llu dual=%llu fn_p=%llu nonpoint=%llu fsfn_merged=%llu tf_stageless=%llu quarantined=%llu runtime_variant=%llu archive_dead=%llu "
            "archive_bypass_cls no_archive=%llu fn_const=%llu specialized_oldos=%llu add_failed=%llu",

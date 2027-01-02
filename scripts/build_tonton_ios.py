@@ -407,7 +407,8 @@ def classic_engine(cache):
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
                     'static void dm_ds_log_frame(uint64_t); static void dm_ds_log_stat(unsigned long long, unsigned long long);\n'
                     'static void dm_ds_black_note(const char *, const char *); static void dm_ds_cond_note(int, int);\n'
-                    'static void dm_ds_watch_pass(unsigned, unsigned, const uint32_t *, uint32_t, uint32_t, uint32_t, int, int, int, uint64_t, int, int);\n'
+                    'static void dm_ds_watch_pass(unsigned, unsigned, const uint32_t *, uint32_t, uint32_t, uint32_t, int, int, int, uint64_t);\n'
+                    'static void dm_ds_watch_a2c(int, int, unsigned);\n'
                     'static void dm_ds_watch_view(int, uint64_t, int, unsigned, unsigned, unsigned, unsigned, int, int, unsigned, int, unsigned, int, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, int, int);\n'
                     'static void dm_ds_watch_sampler(int, int, int, int, int, int, float, float, float, float, int, int, float);\n'
                     'static void dm_ds_watch_prim(uint64_t, unsigned, unsigned, int, int, uint64_t, int, unsigned, unsigned, unsigned, int, int, int);\n'
@@ -439,7 +440,7 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;',
                     '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;\n'
-                    '    dm_ds_watch_pass(g_pass.tw, g_pass.th, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, clear_only, natt, nload, g_bw_load + g_bw_store, S.ms.a2c, S.ms.a2c_dither);   // v29 watcher + v31 a2c per pass, counters only')
+                    '    dm_ds_watch_pass(g_pass.tw, g_pass.th, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, clear_only, natt, nload, g_bw_load + g_bw_store);   // v29 watcher, counters only')
             replace(legacy_renderer,
                     '    ps = g_pso_lmap || ms_fn || min_fn ? nil : pso_pend_take(&k);\n    if (ps) g_pp_taken++;',
                     '    uint64_t ds_kicked0 = g_pp_kicked; int ds_taken = 0;\n'
@@ -1068,6 +1069,9 @@ def classic_engine(cache):
             # compiles after the gate, harvest on submit thread; no
             # preload-all (v28 undone), no alpha change (v28 undone),
             # texture watcher counters/samples only.
+            replace(legacy_renderer,
+                    '    k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c;',
+                    '    k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c; dm_ds_watch_a2c(S.ms.a2c, S.ms.a2c_dither, samples);   // v31 a2c+samples watcher')
             # Texture view watcher at creation (tex_by_id slow path):
             # base_level/nlevels/layers/format/target + base MTL dims/
             # levels/array/pf + flags/stride/pkg/swz. No clamp added.
