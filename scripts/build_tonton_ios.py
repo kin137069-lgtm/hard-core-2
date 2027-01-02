@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 30
+OVERLAY_VERSION = 31
 
 
 def say(message):
@@ -159,7 +159,8 @@ def classic_engine(cache):
                     'static void dm_bake_run(void);\n'
                     'static void dm_bake_warm_drain(void);\n'
                     'static void dm_bake_ram_log(unsigned long long frame);\n'
-                    'static void dm_bake_suspend_flush(void);\n')
+                    'static void dm_bake_suspend_flush(void);\n'
+                    'void dm_bake_hot_harvest(void); void dm_bake_hot_miss_note(const void *);   // v31 hot-set, called from mtl_sub_begin\n')
             replace(legacy_renderer,
                     'static void warm_worker(NSArray<NSString *> *paths) {',
                     '#include "dm_bake.inc"\n'
@@ -215,7 +216,8 @@ def classic_engine(cache):
                     '    int dm_variant_fn = d.vertexFunction != vs->fn || (fs && d.fragmentFunction != fs->fn) || !fs || fsfn != nil;\n'
                     '    id<MTLRenderPipelineState> ps = dm_variant_fn\n'
                     '        ? [g_dev newRenderPipelineStateWithDescriptor:d error:error]   // v17: variant fn, no archive capture\n'
-                    '        : nvn_cached_render_specialized(g_dev, d, specialized, error);')
+                    '        : nvn_cached_render_specialized(g_dev, d, specialized, error);\n'
+                    '    if (dm_variant_fn) dm_ds_bypass_note(7);   // v31 bypass class runtime variant-fn')
             replace(legacy_renderer,
                     '        ps = nvn_cached_render_specialized(g_dev, d, specialized, &retry);',
                     '        ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&retry];   // v17 nonpoint variant: direct, no archive')
@@ -293,7 +295,7 @@ def classic_engine(cache):
             # archive file when the new generation later serializes.
             replace('dm/gfx/nvn/nvn_pipeline_cache.m',
                     '    archive = fresh; cache_generation++;\n',
-                    '    if (attr && [attr fileSize] > 0) { NSString *prev = [cache_file stringByAppendingFormat:@".prev-%d", cache_generation]; [NSFileManager.defaultManager removeItemAtPath:prev error:nil]; [NSFileManager.defaultManager moveItemAtPath:cache_file toPath:prev error:nil]; PCLOG("fresh generation preserved previous archive file=%s size=%llu", prev.UTF8String, (unsigned long long)[attr fileSize]); }\n'
+                    '    if (attr && [attr fileSize] > 0) PCLOG("fresh generation preserved previous archive in place file=%s size=%llu (v31: not moved until new generation serializes over it; old archive stays lookup-able)", cache_file.UTF8String, (unsigned long long)[attr fileSize]);\n'
                     '    archive = fresh; cache_generation++;\n')
             replace(legacy_renderer,
                     'void mtl_drain(void) { pso_learning_drain_timeout(100);',
@@ -405,7 +407,12 @@ def classic_engine(cache):
                     'void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }',
                     'static void dm_ds_log_frame(uint64_t); static void dm_ds_log_stat(unsigned long long, unsigned long long);\n'
                     'static void dm_ds_black_note(const char *, const char *); static void dm_ds_cond_note(int, int);\n'
-                    'static void dm_ds_watch_pass(unsigned, unsigned, const uint32_t *, uint32_t, uint32_t, uint32_t, int, int, int, uint64_t);\n'
+                    'static void dm_ds_watch_pass(unsigned, unsigned, const uint32_t *, uint32_t, uint32_t, uint32_t, int, int, int, uint64_t, int, int);\n'
+                    'static void dm_ds_watch_view(int, uint64_t, int, unsigned, unsigned, unsigned, unsigned, int, int, unsigned, int, unsigned, int, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, int, int);\n'
+                    'static void dm_ds_watch_sampler(int, int, int, int, int, int, float, float, float, float, int, int, float);\n'
+                    'static void dm_ds_watch_prim(uint64_t, unsigned, unsigned, int, int, uint64_t, int, unsigned, unsigned, unsigned, int, int, int);\n'
+                    'static void dm_ds_pred_note(int, uint64_t); static void dm_ds_bypass_note(int);\n'
+                    'void dm_bake_hot_harvest(void); void dm_bake_hot_miss_note(const void *);\n'
                     'static void dm_ds_watch_pso(int, int, int, int, uint64_t, uint64_t, const char *, const char *, unsigned, unsigned, unsigned);\n'
                     'static void dm_ds_watch_alpha_ref(float); static void dm_ds_watch_alpha_miss(unsigned, const char *);\n'
                     'static uint64_t ds_cond_skip, ds_cond_draw;\n'
@@ -432,7 +439,7 @@ def classic_engine(cache):
             replace(legacy_renderer,
                     '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;',
                     '    g_enc = enc_r_begin_pass(pd);\n    args_dirty_all();\n    g_stat_pass++;\n'
-                    '    dm_ds_watch_pass(g_pass.tw, g_pass.th, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, clear_only, natt, nload, g_bw_load + g_bw_store);   // v29 watcher, counters only')
+                    '    dm_ds_watch_pass(g_pass.tw, g_pass.th, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, clear_only, natt, nload, g_bw_load + g_bw_store, S.ms.a2c, S.ms.a2c_dither);   // v29 watcher + v31 a2c per pass, counters only')
             replace(legacy_renderer,
                     '    ps = g_pso_lmap || ms_fn || min_fn ? nil : pso_pend_take(&k);\n    if (ps) g_pp_taken++;',
                     '    uint64_t ds_kicked0 = g_pp_kicked; int ds_taken = 0;\n'
@@ -491,12 +498,16 @@ def classic_engine(cache):
                     '    int dm_primemu_draw = pr && pr->sh[1] && atomic_load(&pr->sh[1]->prim_emu);\n'
                     '    if (dm_primemu_draw) {   // imgw separate from raster wrote, even with TBDR off\n'
                     '        int iw = 0; uint32_t cmask = pr->sh[1]->rf.color_mask;\n'
+                    '        uint64_t dm_img_ser = 0; int dm_img_tid = 0; unsigned dm_img_layer = 0;   // v31 prim watcher: attachment==image serials\n'
+                    '        for (int st = 0; st < 6 && !dm_img_ser; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;\n'
+                    '            for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG && sh->rf.b[i].rw && sh->rf.b[i].reg < 32) { uint64_t hh = S.img[st][sh->rf.b[i].reg]; dm_img_tid = (int)(hh & 0xfffff); dm_img_ser = h_ser(hh); if (dm_img_tid > 0 && dm_img_tid < g_ntreg && g_treg[dm_img_tid].has_v && g_treg[dm_img_tid].v.set_layers) dm_img_layer = g_treg[dm_img_tid].v.min_layer; break; } }\n'
                     '        for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;\n'
                     '            for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_IMG && sh->rf.b[i].rw) iw = 1; }\n'
                     '        for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i]; t->primemu = 1; if (iw) t->imgw = 1;\n'
                     '            if (t->depth == 0 && t->idx >= 0 && (((S.chmask.mask >> (4 * t->idx)) & 0xf) || (cmask >> t->idx & 1))) t->wrote = 1;\n'
                     '            else if (t->depth == 1 && S.ds.dw) t->wrote = 1;\n'
-                    '            else if (t->depth == 2 && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) t->wrote = 1; }\n'
+                    '            else if (t->depth == 2 && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) t->wrote = 1;\n'
+                    '            dm_ds_watch_prim(t->ser, t->lv, t->sl, t->idx, t->depth, dm_img_ser, dm_img_tid, dm_img_layer, S.chmask.mask, cmask, t->load, t->imgw, t->wrote); }   // v31 watcher only\n'
                     '    }\n'
                     '    if (!tbdr_on()) {')
             replace(legacy_renderer,
@@ -765,7 +776,7 @@ def classic_engine(cache):
                     '    ds_log_rotate();\n'
                     '    if (freopen(log.fileSystemRepresentation, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);\n'
                     '    else NSLog(@"[RED] boot: cannot open Documents log (errno %d)", errno);\n'
-                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v30 overlay=30 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=5000000-keep-2400000 =====\\n",\n'
+                    '    fprintf(stderr, "\\n[unified-log] ===== session start %s build=hard-core-2-v31 overlay=31 bundle=%s version=%s ios=%s device=%s unified=Documents/log.txt cap=5000000-keep-2400000 =====\\n",\n'
                     '            [[NSDate date] description].UTF8String,\n'
                     '            NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",\n'
                     '            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ? [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String] : "?",\n'
@@ -1048,6 +1059,119 @@ def classic_engine(cache):
                     '                // Without advanced players',
                     '                [self halt]; self.engine = nil;\n'
                     '                // Without advanced players')
+
+            # ---- overlay v31: hot-set residency + archive hygiene +
+            # predictive/texture watcher (dm_bake.inc / dm_ds_log.inc) ----
+            # v30: frozen verify materialised nothing, exact PSO/shaders
+            # recompiled sync first use; textures still wrong, class
+            # unproven. Hot set (1024 LRU touched rows) background-
+            # compiles after the gate, harvest on submit thread; no
+            # preload-all (v28 undone), no alpha change (v28 undone),
+            # texture watcher counters/samples only.
+            # Texture view watcher at creation (tex_by_id slow path):
+            # base_level/nlevels/layers/format/target + base MTL dims/
+            # levels/array/pf + flags/stride/pkg/swz. No clamp added.
+            replace(legacy_renderer,
+                    '        if (!v) { RED_ONCE(11, "贴图视图建不出 id %d", tid); v = base; }',
+                    '        int ds_view_ok = v != nil;\n'
+                    '        if (!v) { RED_ONCE(11, "贴图视图建不出 id %d", tid); v = base; }\n'
+                    '        dm_ds_watch_view(tid, r.t.serial, r.t.d.format, r.t.d.width, r.t.d.height, r.t.d.depth, r.t.d.levels, r.t.d.target, r.t.d.flags, r.t.d.stride, rp->view_pkg, r.t.swz, r.has_v, r.v.base_level, r.v.nlevels, r.v.min_layer, r.v.nlayers, r.v.format, r.v.target, (unsigned)base.width, (unsigned)base.height, (unsigned)base.mipmapLevelCount, (unsigned)base.arrayLength, (unsigned)base.pixelFormat, (unsigned)base.textureType, (unsigned)l0, (unsigned)nl, (unsigned)s0, (unsigned)ns, (unsigned)tt, pf, need_sw, ds_view_ok);   // v31 watcher only')
+            # Sampler watcher at creation: lod_bias dropped, logged.
+            replace(legacy_renderer,
+                    '    if (s) { g_sview[sid] = (void *)CFBridgingRetain(s); g_srid[sid] = legacy_sampler_rid(s); }',
+                    '    dm_ds_watch_sampler(sid, p.minf, p.magf, p.ws, p.wt, p.wr, p.lod_min, p.lod_max, p.lod_bias, p.aniso, p.cmp_mode, p.reduction, p.border[0]);   // v31 watcher only, lod_bias still dropped\n'
+                    '    if (s) { g_sview[sid] = (void *)CFBridgingRetain(s); g_srid[sid] = legacy_sampler_rid(s); }')
+            # Predictive counters only: pend_full / taken_wait /
+            # harvested+expired_untaken / scan_truncated / sync_reason.
+            replace(legacy_renderer,
+                    '    if (at >= 0 || slot < 0) return;',
+                    '    if (at < 0 && slot < 0) dm_ds_pred_note(0, 0);   // v31 pend_full\n'
+                    '    if (at >= 0 || slot < 0) return;')
+            replace(legacy_renderer,
+                    'static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k) {',
+                    'static _Atomic int g_pp_last_take_state;   // v31: 0 absent 1 taken 2 present-but-failed\n'
+                    'static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k) {')
+            replace(legacy_renderer,
+                    '    if (at >= 0) { while (!g_pp[at].done) pthread_cond_wait(&g_pp_cv, &g_pp_mu); ps = g_pp[at].ps; g_pp[at].ps = nil; g_pp[at].used = 0; }',
+                    '    atomic_store(&g_pp_last_take_state, at < 0 ? 0 : 1);\n'
+                    '    if (at >= 0) { uint64_t ds_w0 = g_pp[at].done ? 0 : bp_now(); while (!g_pp[at].done) pthread_cond_wait(&g_pp_cv, &g_pp_mu); if (ds_w0) dm_ds_pred_note(4, bp_now() - ds_w0); ps = g_pp[at].ps; if (!ps) atomic_store(&g_pp_last_take_state, 2); g_pp[at].ps = nil; g_pp[at].used = 0; }   // v31 taken_wait')
+            replace(legacy_renderer,
+                    '            if (ps) {\n                pthread_mutex_unlock(&g_pp_mu);',
+                    '            if (ps) { dm_ds_pred_note(2, 0); dm_ds_pred_note(3, 0);   // v31 harvested = expired_untaken (done, never taken)\n'
+                    '                pthread_mutex_unlock(&g_pp_mu);')
+            replace(legacy_renderer,
+                    '    for (int guard = 0; guard < 200000 && na < QN; guard++) {',
+                    '    int guard; for (guard = 0; guard < 200000 && na < QN; guard++) {')
+            replace(legacy_renderer,
+                    '    for (int i = 0; i < na; i++) pso_pend_kick(&qa[i].k, (__bridge NvShader *)qa[i].vs, (__bridge NvShader *)qa[i].fs);',
+                    '    if (guard >= 200000 || na >= QN) dm_ds_pred_note(1, 0);   // v31 scan_truncated\n'
+                    '    for (int i = 0; i < na; i++) pso_pend_kick(&qa[i].k, (__bridge NvShader *)qa[i].vs, (__bridge NvShader *)qa[i].fs);')
+            # Sync-compile reason + hot miss classification.
+            replace(legacy_renderer,
+                    '    else {\n'
+                    '        if (pso_parallel_on() && g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }   // First miss in this submission: first kick the later ones out to compile in parallel, then synchronously compile the one at hand\n',
+                    '    else {\n'
+                    '        int ds_reason = g_pso_lmap ? 0 : (ms_fn || min_fn) ? 1 : atomic_load(&g_pp_last_take_state) == 2 ? 3 : !pso_parallel_on() ? 4 : g_pp_submit_mark == g_sub_serial ? 5 : 2;   // v31 sync_reason lmap/variant/pend_miss/pend_failed/parallel_off/already_predicted\n'
+                    '        dm_ds_pred_note(10 + ds_reason, 0); dm_bake_hot_miss_note(&k);\n'
+                    '        if (pso_parallel_on() && g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }   // First miss in this submission: first kick the later ones out to compile in parallel, then synchronously compile the one at hand\n')
+            # Hot harvest on the submit thread at submission begin.
+            replace(legacy_renderer,
+                    '    warm_claim();\n    if (g_cb) MDIE("提交重入");',
+                    '    warm_claim();\n    dm_bake_hot_harvest();   // v31 hot-set claim, submit thread\n'
+                    '    if (g_cb) MDIE("提交重入");')
+            # Archive hygiene: forced init export + bypass classes in
+            # the cache status (no_archive/fn_const/specialized/add_failed).
+            replace('dm/gfx/nvn/nvn_pipeline_cache.h',
+                    '    uint64_t hits, misses, bypassed, added, saved;',
+                    '    uint64_t hits, misses, bypassed, added, saved;\n'
+                    '    uint64_t bypass_cls[4];   // v31: no_archive, fn_const, specialized_oldos, add_failed')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.h',
+                    'id<MTLRenderPipelineState> nvn_cached_render(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, NSError **error);',
+                    'void nvn_cache_init_now(id<MTLDevice> device);   // v31: force init before census snapshot\n'
+                    'id<MTLRenderPipelineState> nvn_cached_render(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, NSError **error);')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    'static BOOL can_archive(id<MTLFunction> function) {',
+                    'void nvn_cache_init_now(id<MTLDevice> device) {   // v31 honest loaded/hits\n'
+                    '    if (!device) return;\n'
+                    '    pthread_mutex_lock(&cache_mu); cache_init(device); pthread_mutex_unlock(&cache_mu);\n'
+                    '}\n'
+                    'static BOOL can_archive(id<MTLFunction> function) {')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    BOOL eligible = archive && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);\n'
+                    '    if (specialized) {\n'
+                    '        if (@available(iOS 18.0, macOS 15.0, *)) { /* Device serialization supported. */ }\n'
+                    '        else eligible = NO;\n'
+                    '    }',
+                    '    BOOL eligible = archive && can_archive(desc.vertexFunction) && can_archive(desc.fragmentFunction);\n'
+                    '    int bypass_cls = !archive ? 0 : 1;\n'
+                    '    if (specialized) {\n'
+                    '        if (@available(iOS 18.0, macOS 15.0, *)) { /* Device serialization supported. */ }\n'
+                    '        else { eligible = NO; bypass_cls = 2; }\n'
+                    '    }')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    } else stats.bypassed++;\n'
+                    '    pthread_mutex_unlock(&cache_mu);\n'
+                    '    if (result) { if (error) *error = nil; return result; }\n'
+                    '    // Ordinary compilation stays outside the archive mutex',
+                    '    } else { stats.bypassed++; stats.bypass_cls[bypass_cls]++; }\n'
+                    '    pthread_mutex_unlock(&cache_mu);\n'
+                    '    if (result) { if (error) *error = nil; return result; }\n'
+                    '    // Ordinary compilation stays outside the archive mutex')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '        else { stats.bypassed++; if (stats.bypassed < 5) PCLOG("render archive fallback: %s", add_error.localizedDescription.UTF8String); }',
+                    '        else { stats.bypassed++; stats.bypass_cls[3]++; if (stats.bypassed < 5) PCLOG("render archive fallback: %s", add_error.localizedDescription.UTF8String); }')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '    } else stats.bypassed++;\n'
+                    '    pthread_mutex_unlock(&cache_mu);\n'
+                    '    if (result) { if (error) *error = nil; return result; }\n'
+                    '    result = [device newComputePipelineStateWithFunction:function error:error];',
+                    '    } else { stats.bypassed++; stats.bypass_cls[archive ? 1 : 0]++; }\n'
+                    '    pthread_mutex_unlock(&cache_mu);\n'
+                    '    if (result) { if (error) *error = nil; return result; }\n'
+                    '    result = [device newComputePipelineStateWithFunction:function error:error];')
+            replace('dm/gfx/nvn/nvn_pipeline_cache.m',
+                    '        else { stats.bypassed++; if (stats.bypassed < 5) PCLOG("compute archive fallback: %s", add_error.localizedDescription.UTF8String); }',
+                    '        else { stats.bypassed++; stats.bypass_cls[3]++; if (stats.bypassed < 5) PCLOG("compute archive fallback: %s", add_error.localizedDescription.UTF8String); }')
 
             pairs = (
                 ('dm/gfx/tools/dmsh_legacy_atomic.py', 'dm/gfx/tools/dmsh_legacy_atomic.py'),

@@ -132,6 +132,27 @@
 // also flushes on the periodic RAM cadence when added>saved and on
 // mtl_drain (suspend hook, overlay-wired).
 //
+// v31 hot-set residency (v30 evidence: frozen verify 212351->212360
+// delta9 truly_new0 materialised nothing; recorded exact PSO/shaders
+// recompiled sync first use every launch, sync294/2111.9ms,
+// worst1280ms 80PSO+103libs, resident672/6144 evict0, footprint1435
+// avail912 thermal0; v28 preload16105/253s ineffective undone, never
+// revive). NOT preload-all: persist actual runtime-used exact PSO
+// rows (touch on pso_get hit, encoded once per distinct key) capped
+// 1024 LRU in dm_bake_hot.tsv, updated on record poll + suspend;
+// next launch 2 background workers compile only that hot set after
+// the gate (menu time, guest never blocked, verify-second gate
+// untouched), harvest into g_pso/g_shcache on the submit thread
+// (mtl_sub_begin). First v31 launch bootstraps from the last 1024
+// recorded user/local rows (no hot file yet). RAM guard stops hot
+// build over 1650MB footprint / under 400MB avail; resident cap
+// stays 6144 LRU. DM_DS_HOT=0 disables. Archive hygiene: quarantine
+// updates in memory on save (locked), fresh generation no longer
+// moves the previous archive file away (it stays lookup-able until
+// the new generation serializes over it), archive init forced
+// before census snapshot so loaded/hits are honest, bypass counted
+// by variant class. Texture/predictive watcher only, no behaviour.
+//
 #include <sys/sysctl.h>
 // Resume: Documents/dm_bake_checkpoint.tsv (beside DM_SAVE, never inside
 // the save) records each finished item under an identity hash of the
@@ -184,6 +205,10 @@ static uint64_t dm_bake_footprint(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
     return info.phys_footprint;
 }
+static _Atomic uint32_t g_hot_rows, g_hot_built, g_hot_failed,
+    g_hot_claimed, g_hot_lib_built, g_hot_ram_stop, g_hot_bootstrap;
+static _Atomic uint64_t g_hot_hit_at_draw, g_hot_miss_reason[5];
+static _Atomic int g_hot_build_done, g_hot_started;
 static void dm_bake_ram(const char *tag, unsigned long long frame) {
     nvn_cache_status cs; nvn_cache_snapshot(&cs);
     unsigned long long avail = 0;
@@ -196,15 +221,33 @@ static void dm_bake_ram(const char *tag, unsigned long long frame) {
          (unsigned long long)(g_dev ? g_dev.currentAllocatedSize >> 20 : 0),
          cs.loaded, cs.hits, cs.misses, cs.bypassed, cs.added, cs.saved,
          cs.write_failed, cs.disabled);
+    if (atomic_load(&g_hot_started) || atomic_load(&g_hot_rows))
+        MLOG("[ds-hot] %s frame=%llu hot_rows=%u hot_built=%u hot_claimed=%u "
+             "hot_hit_at_draw=%llu hot_miss_reason pending=%llu failed=%llu claimed_miss=%llu not_in_hot=%llu unrecordable=%llu "
+             "lib_built=%u hot_failed=%u build_done=%d ram_stop=%u bootstrap=%u resident_pso=%u cap6144",
+             tag, frame, atomic_load(&g_hot_rows), atomic_load(&g_hot_built),
+             atomic_load(&g_hot_claimed),
+             (unsigned long long)atomic_load(&g_hot_hit_at_draw),
+             (unsigned long long)atomic_load(&g_hot_miss_reason[0]),
+             (unsigned long long)atomic_load(&g_hot_miss_reason[1]),
+             (unsigned long long)atomic_load(&g_hot_miss_reason[2]),
+             (unsigned long long)atomic_load(&g_hot_miss_reason[3]),
+             (unsigned long long)atomic_load(&g_hot_miss_reason[4]),
+             atomic_load(&g_hot_lib_built), atomic_load(&g_hot_failed),
+             atomic_load(&g_hot_build_done), atomic_load(&g_hot_ram_stop),
+             atomic_load(&g_hot_bootstrap), g_pso.n);
 }
 static void dm_bake_record_poll(unsigned long long frame, int force);
 static int dm_bake_archive_flush(const char *why);
+static void dm_bake_hot_write(int force);
+static void dm_bake_hot_start(void);
 static _Atomic int g_bake_gate_done, g_bake_archive_dead, g_bake_archive_verified;
 static void dm_bake_ram_log(unsigned long long frame) {
     // Recording poll first (own throttle/thread check inside); the RAM
     // line itself is throttled so the 60-frame cadence from
     // dm_ds_log_frame does not flood the log.
     dm_bake_record_poll(frame, 0);
+    dm_bake_hot_write(0);   // throttled inside; submit-thread cadence
     if (atomic_load(&g_bake_armed) && atomic_load(&g_bake_gate_done) &&
         !atomic_load(&g_bake_archive_dead)) {
         nvn_cache_status cs; nvn_cache_snapshot(&cs);
@@ -456,6 +499,7 @@ static pthread_mutex_t g_bake_flush_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_bake_suspect_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSString *> *g_bake_suspects;
 static NSMutableSet<NSString *> *g_bake_quarantine;
+static pthread_mutex_t g_bake_quar_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint32_t g_bake_flush_n, g_bake_exact_archive, g_bake_exact_direct, g_bake_exact_quar;
 static _Atomic uint32_t g_bake_exact_ok, g_bake_exact_fail, g_bake_synth_phase;
 static NSMutableArray<NSString *> *g_bake_exact_failed_rows;
@@ -463,7 +507,9 @@ static pthread_mutex_t g_bake_exact_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_bake_census_complete;
 static uint64_t g_bake_fill_ms, g_bake_recorded_unique;
 int dm_bake_census_complete(void) { return !atomic_load(&g_bake_armed) || atomic_load(&g_bake_census_complete); }
+static _Atomic int g_bake_exact_note_suppress;   // v31 hot build: census already closed
 static void dm_bake_exact_note(int ok, NSString *row_hex) {
+    if (atomic_load(&g_bake_exact_note_suppress)) return;
     if (atomic_load(&g_bake_synth_phase)) return;
     if (ok) { atomic_fetch_add(&g_bake_exact_ok, 1); return; }
     atomic_fetch_add(&g_bake_exact_fail, 1);
@@ -658,11 +704,17 @@ static void dm_bake_quarantine_load(NSString *identity) {
 static void dm_bake_quarantine_save(NSArray<NSString *> *suspects) {
     NSString *path = dm_bake_sibling_path(@"dm_bake_quarantine.tsv");
     if (!path || !g_bake_identity_cached) return;
-    NSMutableSet<NSString *> *items = [NSMutableSet setWithSet:g_bake_quarantine ?: [NSSet set]];
+    pthread_mutex_lock(&g_bake_quar_mu);
+    if (!g_bake_quarantine) g_bake_quarantine = [NSMutableSet set];
     for (NSString *s in suspects) {
         NSString *item = [s componentsSeparatedByString:@"\t"].firstObject;
-        if ([item hasPrefix:@"R:"]) [items addObject:item];
+        // v31: in-memory quarantine updates on save, so later builds
+        // this launch go direct instead of re-poisoning a fresh
+        // archive generation with the same rows.
+        if ([item hasPrefix:@"R:"]) [g_bake_quarantine addObject:item];
     }
+    NSMutableSet<NSString *> *items = [NSMutableSet setWithSet:g_bake_quarantine];
+    pthread_mutex_unlock(&g_bake_quar_mu);
     if (!items.count) return;
     NSMutableString *out = [NSMutableString stringWithFormat:@"# chain\t%s\n# bake_identity\t%@\n",
                             DMSH_CHAIN, g_bake_identity_cached];
@@ -808,23 +860,30 @@ static id<MTLRenderPipelineState> dm_bake_exact_build(pso_key *k, NvShader *vs,
     if (!atomic_load(&g_bake_armed))
         return pso_build(k, vs, fs, fsfn, merged, specialized, error);
     NSString *item = row_hex ? [@"R:" stringByAppendingString:row_hex] : nil;
+    pthread_mutex_lock(&g_bake_quar_mu);
     int quarantined = item && [g_bake_quarantine containsObject:item];
+    pthread_mutex_unlock(&g_bake_quar_mu);
     int stageless = (!fs && !fsfn) || k->fsfn == TF_MARK;
     // Variant-function descriptors never enter the binary archive
     // (v17, proven poison: serialize "expecting fragment stage in
     // pipeline no. 10" at added=16): fn_u (all-uint), dual-source,
     // fn_p prim-emu, non-point vertex, specialized/merged fsfn.
+    // v31 bypass counted by class: 0 fn_u 1 dual 2 fn_p 3 nonpoint
+    // 4 fsfn/merged 5 tf/stageless 6 quarantined 8 archive-dead.
     int variant = fsfn != nil || k->fsfn != NULL;
+    int bypass_cls = variant ? 4 : -1;
     if (fs && !fsfn) {
-        if (fs->fn_u && legacy_pso_all_uint(k, fs, merged)) variant = 1;
+        if (fs->fn_u && legacy_pso_all_uint(k, fs, merged)) { variant = 1; bypass_cls = 0; }
         if (fs->has_dual && k->cfmt[0] && (!merged || k->lmap[0] == 0) &&
             (k->blend_en & 1) && !pf_int_kind(k->cfmt[0]) &&
-            blend_reads_src1(k->blend[0])) variant = 1;
-        if (fs->fn_p && dm_ds_prim_on()) variant = 1;
+            blend_reads_src1(k->blend[0])) { variant = 1; bypass_cls = 1; }
+        if (fs->fn_p && dm_ds_prim_on()) { variant = 1; bypass_cls = 2; }
     }
     if (k->topology != MTLPrimitiveTopologyClassPoint && k->fsfn != TF_MARK &&
-        nonpoint_sources_manifest()[@"shaders"][@(vs->key)]) variant = 1;
+        nonpoint_sources_manifest()[@"shaders"][@(vs->key)]) { variant = 1; if (bypass_cls < 0) bypass_cls = 3; }
     if (stageless || quarantined || variant || atomic_load(&g_bake_archive_dead)) {
+        dm_ds_bypass_note(quarantined ? 6 : stageless ? 5 :
+                          bypass_cls >= 0 ? bypass_cls : 8);
         if (quarantined) atomic_fetch_add(&g_bake_exact_quar, 1);
         else atomic_fetch_add(&g_bake_exact_direct, 1);
         if (variant) { static _Atomic uint32_t vn;
@@ -861,6 +920,7 @@ static void dm_bake_suspend_flush(void) {
     // Force: suspend must not be throttled away (2 s batch window)
     // and queued atomic writes must land before background kill.
     dm_bake_record_poll(0, 1);
+    dm_bake_hot_write(1);
     if (g_rec_write_q) dispatch_sync(g_rec_write_q, ^{});
     int verified = dm_bake_archive_flush("suspend");
     // Even if that flush poisoned, fsync the checkpoint so finished
@@ -1613,6 +1673,10 @@ static void dm_bake_run(void) {
         return;
     }
     uint64_t t0 = bp_now();
+    // v31: force archive init before any census snapshot, so
+    // loaded/hits are honest (v30 census loaded=0 was a pre-init
+    // artifact; the archive file existed and loaded later).
+    nvn_cache_init_now(g_dev);
     dm_bake_ram("before", 0);
     dm_ds_tex_bake_census();   // [ds-tex] cache coverage before the bake
     // HARD GATE (bazomba-style): guest never enters until census is
@@ -2211,6 +2275,7 @@ static void dm_bake_run(void) {
          "%lu shaders and every recorded exact pipeline were built in the gate",
          (unsigned long)keys.count);
     dm_bake_ram("after", 0);
+    dm_bake_hot_start();   // v31: background hot compile, menu time
 }
 
 // Frontend gate poll for front_ios.m: returns the NVN_PREP_* state.
@@ -2223,6 +2288,350 @@ int dm_bake_gate_poll(uint32_t *total, uint32_t *done, uint32_t *failed, uint32_
     return s.state;
 }
 void dm_bake_gate_start(void) { mtl_prepare_start(); }
+
+
+// ---- overlay v31: hot-set residency (see header note) ----
+#define DM_HOT_TOUCH_SLOTS 4096
+typedef struct { uint64_t h, last_frame, count; NSString *row; } dm_hot_touch;
+static dm_hot_touch g_hot_touch[DM_HOT_TOUCH_SLOTS];
+static uint32_t g_hot_touch_n;
+static uint64_t g_hot_resident[2048];   // final claimed key hashes
+static NSArray<NSString *> *g_hot_seed_rows;
+static NSSet<NSString *> *g_hot_seed_set;
+static NSMutableSet<NSString *> *g_hot_failed_rows, *g_hot_claimed_rows;
+static NSMutableArray<WarmItem *> *g_hot_pending;
+static pthread_mutex_t g_hot_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_hot_last_write_ns;
+static uint32_t g_hot_last_write_n;
+static int dm_hot_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_DS_HOT"); v = !(e && !strcmp(e, "0")); }
+    return v;
+}
+static int dm_hot_max(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_DS_HOT_MAX");
+        v = e ? atoi(e) : 1024; if (v < 0) v = 0; if (v > 2048) v = 2048; }
+    return v;
+}
+static NSString *dm_hot_path(void) { return dm_bake_sibling_path(@"dm_bake_hot.tsv"); }
+static int dm_hot_resident_has(uint64_t h) {
+    if (!h) return 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t v = g_hot_resident[(h + i) & 2047];
+        if (v == h) return 1;
+        if (!v) return 0;
+    }
+    return 0;
+}
+static void dm_hot_resident_add(uint64_t h) {
+    if (!h) return;
+    for (int i = 0; i < 16; i++) {
+        uint64_t *slot = &g_hot_resident[(h + i) & 2047];
+        if (*slot == h) return;
+        if (!*slot) { *slot = h; return; }
+    }
+}
+// Encode a live key to its recorded row, or nil when unrecordable
+// (merged/specialized fsfn: fz_desc is not recoverable from g_pso).
+static NSString *dm_hot_row_for_key(const pso_key *k) {
+    NvShader *vs = (__bridge NvShader *)k->vs;
+    NvShader *fs = (__bridge NvShader *)k->fs;
+    if (!vs) return nil;
+    int lmap = 0;
+    for (int j = 0; j < 8; j++) lmap |= k->lmap[j] != 0;
+    if (k->fsfn != TF_MARK && (k->fsfn || lmap)) return nil;
+    pso_skey sk; char shex[sizeof(pso_skey) * 2 + 1];
+    pso_skey_from(k, vs, fs, lmap, NULL, &sk);
+    pso_skey_hex(&sk, shex);
+    return [NSString stringWithFormat:@"%@\t%s",
+            k->fsfn == TF_MARK ? @"T" : @"R", shex];
+}
+static void dm_hot_touch_key(const void *kp, uint64_t frame) {
+    if (!dm_hot_on() || !frame) return;
+    uint64_t h = nvn_hm_hash(kp, g_pso.klen);
+    if (dm_hot_resident_has(h)) atomic_fetch_add(&g_hot_hit_at_draw, 1);
+    for (int i = 0; i < 16; i++) {
+        dm_hot_touch *t = &g_hot_touch[(h + i) & (DM_HOT_TOUCH_SLOTS - 1)];
+        if (t->h == h) { t->last_frame = frame; t->count++; return; }
+        if (!t->h) {
+            t->h = h; t->last_frame = frame; t->count = 1;
+            t->row = dm_hot_row_for_key((const pso_key *)kp);
+            if (t->row) g_hot_touch_n++;
+            return;
+        }
+    }
+}
+static int dm_hot_touch_cmp(const void *a, const void *b) {
+    const dm_hot_touch *x = a, *y = b;
+    if (x->last_frame != y->last_frame) return x->last_frame > y->last_frame ? -1 : 1;
+    return x->count > y->count ? -1 : x->count < y->count ? 1 : 0;
+}
+static void dm_bake_hot_write(int force) {
+    if (!dm_hot_on() || !atomic_load(&g_bake_gate_done)) return;
+    uint64_t now = bp_now();
+    if (!force) {
+        if (!g_hot_touch_n) return;
+        if (g_hot_touch_n == g_hot_last_write_n &&
+            now - g_hot_last_write_ns < 60000000000ull) return;
+        if (now - g_hot_last_write_ns < 10000000000ull) return;
+    }
+    if (!g_hot_touch_n && !g_hot_seed_rows.count) return;
+    g_hot_last_write_ns = now; g_hot_last_write_n = g_hot_touch_n;
+    int cap = dm_hot_max();
+    dm_hot_touch *arr = malloc(sizeof *arr * DM_HOT_TOUCH_SLOTS);
+    if (!arr) return;
+    uint32_t n = 0;
+    for (int i = 0; i < DM_HOT_TOUCH_SLOTS; i++)
+        if (g_hot_touch[i].row) arr[n++] = g_hot_touch[i];
+    qsort(arr, n, sizeof *arr, dm_hot_touch_cmp);
+    NSMutableOrderedSet<NSString *> *rows = [NSMutableOrderedSet orderedSet];
+    for (uint32_t i = 0; i < n && (int)rows.count < cap; i++)
+        [rows addObject:arr[i].row];
+    free(arr);
+    // Untouched seed rows fill the tail: a menu-only session must
+    // not destroy last session's gameplay hot set.
+    for (NSString *row in g_hot_seed_rows ?: @[])
+        if ((int)rows.count < cap) [rows addObject:row];
+    if (!rows.count) return;
+    NSString *path = dm_hot_path();
+    if (!path) return;
+    NSArray<NSString *> *copy = rows.array;
+    uint32_t touched = g_hot_touch_n;
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("dm.bake.hot",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    void (^write)(void) = ^{
+        @autoreleasepool {
+            int ok = dm_bake_write_rows(path,
+                [NSMutableOrderedSet orderedSetWithArray:copy]);
+            MLOG("[ds-hot] persist rows=%lu touched_distinct=%u cap=%d ok=%d file=dm_bake_hot.tsv (actual runtime-used exact PSO+shader keys, LRU)",
+                 (unsigned long)copy.count, touched, cap, ok);
+        }
+    };
+    if (force) dispatch_sync(q, write); else dispatch_async(q, write);
+}
+static NSArray<NSString *> *dm_hot_load_rows(void) {
+    int cap = dm_hot_max();
+    NSMutableOrderedSet<NSString *> *rows = [NSMutableOrderedSet orderedSet];
+    NSString *txt = [NSString stringWithContentsOfFile:dm_hot_path()
+                                              encoding:NSUTF8StringEncoding error:nil];
+    if (txt.length) {
+        NSArray<NSString *> *lines = [txt componentsSeparatedByString:@"\n"];
+        NSString *chain = [NSString stringWithFormat:@"chain=%s", DMSH_CHAIN];
+        if (!lines.count || ![lines[0] containsString:chain]) {
+            MLOG("[ds-hot] hot file ignored: chain mismatch head=%s",
+                 lines.count ? lines[0].UTF8String : "-");
+            txt = nil;
+        } else {
+            for (NSString *raw in lines) {
+                NSString *line = [raw stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (([line hasPrefix:@"R\t"] || [line hasPrefix:@"T\t"]) &&
+                    (int)rows.count < cap) [rows addObject:line];
+            }
+        }
+    }
+    if (!rows.count) {
+        // Bootstrap (first v31 launch): last recorded user/local rows
+        // are the most recently recorded runtime pipelines. This is
+        // a one-time seed, replaced by touched rows after play.
+        NSMutableArray<NSString *> *all = [NSMutableArray array];
+        for (NSString *path in @[pso_user_path() ?: @"", dm_bake_local_path() ?: @""]) {
+            NSString *t = path.length ? [NSString stringWithContentsOfFile:path
+                encoding:NSUTF8StringEncoding error:nil] : nil;
+            for (NSString *raw in [t componentsSeparatedByString:@"\n"]) {
+                NSString *line = [raw stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if ([line hasPrefix:@"R\t"] || [line hasPrefix:@"T\t"])
+                    [all addObject:line];
+            }
+        }
+        for (NSInteger i = (NSInteger)all.count - 1; i >= 0 && (int)rows.count < cap; i--)
+            [rows addObject:all[i]];
+        if (rows.count) {
+            atomic_store(&g_hot_bootstrap, 1);
+            MLOG("[ds-hot] bootstrap seed from last recorded rows=%lu of %lu (no dm_bake_hot.tsv yet; touched rows replace it)",
+                 (unsigned long)rows.count, (unsigned long)all.count);
+        }
+    }
+    return rows.array;
+}
+static void dm_bake_hot_start(void) {
+    if (!dm_hot_on() || !atomic_load(&g_bake_armed)) {
+        MLOG("[ds-hot] disabled (DM_DS_HOT=0 or DM_BAKE=0): no hot compile");
+        return;
+    }
+    if (atomic_exchange(&g_hot_started, 1)) return;
+    NSArray<NSString *> *rows = dm_hot_load_rows();
+    g_hot_seed_rows = rows;
+    g_hot_seed_set = [NSSet setWithArray:rows];
+    g_hot_failed_rows = [NSMutableSet set];
+    g_hot_claimed_rows = [NSMutableSet set];
+    g_hot_pending = [NSMutableArray array];
+    atomic_store(&g_hot_rows, (uint32_t)rows.count);
+    if (!rows.count) {
+        atomic_store(&g_hot_build_done, 1);
+        MLOG("[ds-hot] hot_rows=0: nothing to compile this launch; touched rows persist for next launch");
+        return;
+    }
+    uint64_t t0 = bp_now();
+    MLOG("[ds-hot] background compile start hot_rows=%lu workers=2 cap=%d bootstrap=%u footprint=%lluMB (menu time, guest not blocked, harvest on submit thread)",
+         (unsigned long)rows.count, dm_hot_max(),
+         atomic_load(&g_hot_bootstrap),
+         (unsigned long long)(dm_bake_footprint() >> 20));
+    NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
+    pthread_mutex_t *dict_mu = malloc(sizeof *dict_mu);
+    pthread_mutex_init(dict_mu, NULL);
+    __block _Atomic NSUInteger next = 0;
+    __block _Atomic int workers_left = 2;
+    atomic_store(&g_bake_exact_note_suppress, 1);
+    for (int w = 0; w < 2; w++)
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (;;) {
+                NSUInteger i = atomic_fetch_add(&next, 1);
+                if (i >= rows.count) break;
+                if ((i & 15) == 0) {
+                    uint64_t fp = dm_bake_footprint() >> 20;
+                    unsigned long long avail = 0;
+#if TARGET_OS_IPHONE
+                    avail = (unsigned long long)(os_proc_available_memory() >> 20);
+#endif
+                    if (fp > 1650 || (avail && avail < 400)) {
+                        atomic_fetch_add(&g_hot_ram_stop, 1);
+                        MLOG("[RED] [ds-hot] RAM guard stop at row=%lu/%lu footprint=%lluMB avail=%lluMB (inside 2GB, cap6144)",
+                             (unsigned long)i, (unsigned long)rows.count, fp, avail);
+                        break;
+                    }
+                }
+                @autoreleasepool {
+                    NSString *line = rows[i];
+                    NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+                    pso_skey sk;
+                    if (c.count < 2 || pso_skey_parse(c[1].UTF8String, &sk) || sk.merged) {
+                        atomic_fetch_add(&g_hot_failed, 1);
+                        pthread_mutex_lock(&g_hot_mu);
+                        [g_hot_failed_rows addObject:line];
+                        pthread_mutex_unlock(&g_hot_mu);
+                        continue;
+                    }
+                    NSString *vkey = warm_key(sk.vs, sizeof sk.vs);
+                    NSString *fkey = warm_key(sk.fs, sizeof sk.fs);
+                    pthread_mutex_lock(dict_mu);
+                    NSUInteger dict_before = dict.count;
+                    NvShader *vs = vkey.length ? warm_shader(dict, vkey, sk.vs_stage) : nil;
+                    NvShader *fs = fkey.length ? warm_shader(dict, fkey, sk.fs_stage) : nil;
+                    if (dict.count > dict_before)
+                        atomic_fetch_add(&g_hot_lib_built,
+                                         (uint32_t)(dict.count - dict_before));
+                    pthread_mutex_unlock(dict_mu);
+                    if (!vs || (fkey.length && !fs)) {
+                        atomic_fetch_add(&g_hot_failed, 1);
+                        pthread_mutex_lock(&g_hot_mu);
+                        [g_hot_failed_rows addObject:line];
+                        pthread_mutex_unlock(&g_hot_mu);
+                        continue;
+                    }
+                    pso_key k = sk.k;
+                    k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs;
+                    k.fsfn = [c[0] isEqualToString:@"T"] ? TF_MARK : NULL;
+                    NSError *e = nil;
+                    id<MTLRenderPipelineState> ps = dm_bake_exact_build(&k, vs, fs,
+                        nil, 0, vs->specialized || (fs && fs->specialized), &e, c[1]);
+                    if (!ps) {
+                        atomic_fetch_add(&g_hot_failed, 1);
+                        pthread_mutex_lock(&g_hot_mu);
+                        [g_hot_failed_rows addObject:line];
+                        pthread_mutex_unlock(&g_hot_mu);
+                        continue;
+                    }
+                    WarmItem *wi = [WarmItem new];
+                    wi->kind = 1; wi->vs_key = vkey; wi->fs_key = fkey;
+                    wi->vs = vs; wi->fs = fs; wi->pso = k; wi->object = ps;
+                    pthread_mutex_lock(&g_hot_mu);
+                    [g_hot_pending addObject:wi];
+                    [g_hot_claimed_rows addObject:line];
+                    pthread_mutex_unlock(&g_hot_mu);
+                    atomic_fetch_add(&g_hot_built, 1);
+                }
+            }
+            if (atomic_fetch_sub(&workers_left, 1) == 1) {
+                atomic_store(&g_bake_exact_note_suppress, 0);
+                atomic_store(&g_hot_build_done, 1);
+                MLOG("[ds-hot] background compile done hot_rows=%u hot_built=%u hot_failed=%u lib_built=%u ram_stop=%u ms=%llu footprint=%lluMB resident_pso=%u (claimed=%u so far, harvest continues on submit thread)",
+                     atomic_load(&g_hot_rows), atomic_load(&g_hot_built),
+                     atomic_load(&g_hot_failed), atomic_load(&g_hot_lib_built),
+                     atomic_load(&g_hot_ram_stop),
+                     (unsigned long long)((bp_now() - t0) / 1000000ull),
+                     (unsigned long long)(dm_bake_footprint() >> 20), g_pso.n,
+                     atomic_load(&g_hot_claimed));
+            }
+        });
+}
+// Submit thread only (mtl_sub_begin): claim built hot pipelines into
+// g_pso/g_shcache, substituting already-registered shader objects so
+// live draw keys byte-match (same rule as warm_claim).
+void dm_bake_hot_harvest(void) {
+    if (!atomic_load(&g_hot_started)) return;
+    pthread_mutex_lock(&g_hot_mu);
+    if (!g_hot_pending.count) { pthread_mutex_unlock(&g_hot_mu); return; }
+    NSArray<WarmItem *> *items = [g_hot_pending copy];
+    [g_hot_pending removeAllObjects];
+    pthread_mutex_unlock(&g_hot_mu);
+    uint32_t claimed = 0;
+    for (WarmItem *item in items) {
+        if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+        NvShader *vs = g_shcache[item->vs_key];
+        NvShader *fs = item->fs_key.length ? g_shcache[item->fs_key] : nil;
+        if (!vs) { vs = item->vs; g_shcache[item->vs_key] = vs; }
+        if (item->fs_key.length && !fs) { fs = item->fs; g_shcache[item->fs_key] = fs; }
+        item->pso.vs = (__bridge void *)vs;
+        item->pso.fs = (__bridge void *)fs;
+        if (!hm_get_id(&g_pso, &item->pso)) {
+            hm_put_id(&g_pso, &item->pso, item->object);
+            claimed++;
+        }
+        dm_hot_resident_add(nvn_hm_hash(&item->pso, g_pso.klen));
+    }
+    if (claimed) {
+        uint32_t total = atomic_fetch_add(&g_hot_claimed, claimed) + claimed;
+        static uint32_t logged_at;
+        if (total - logged_at >= 128 || atomic_load(&g_hot_build_done)) {
+            logged_at = total;
+            MLOG("[ds-hot] harvest claimed=%u hot_claimed=%u/%u resident_pso=%u frame=%llu",
+                 claimed, total, atomic_load(&g_hot_rows), g_pso.n,
+                 (unsigned long long)atomic_load(&g_cur_frame));
+        }
+    }
+}
+// Sync-compile miss classification (called from pso_get overlay hook,
+// sync misses only, so row encoding cost is noise vs the compile).
+void dm_bake_hot_miss_note(const void *kp) {
+    if (!atomic_load(&g_hot_started)) return;
+    NSString *row = dm_hot_row_for_key((const pso_key *)kp);
+    int reason;
+    if (!row) reason = 4;                       // unrecordable merged/variant
+    else if (![g_hot_seed_set containsObject:row]) reason = 3;   // not in hot
+    else {
+        pthread_mutex_lock(&g_hot_mu);
+        if ([g_hot_failed_rows containsObject:row]) reason = 1;
+        else if ([g_hot_claimed_rows containsObject:row]) reason = 2;
+        else reason = 0;                        // pending / not yet built
+        pthread_mutex_unlock(&g_hot_mu);
+    }
+    atomic_fetch_add(&g_hot_miss_reason[reason], 1);
+    if (reason <= 2) {
+        static _Atomic int samples;
+        if (atomic_fetch_add(&samples, 1) < 16)
+            MLOG("[ds-hot] hot_miss_reason=%s build_done=%d built=%u claimed=%u frame=%llu",
+                 reason == 0 ? "pending" : reason == 1 ? "failed" : "claimed_miss",
+                 atomic_load(&g_hot_build_done), atomic_load(&g_hot_built),
+                 atomic_load(&g_hot_claimed),
+                 (unsigned long long)atomic_load(&g_cur_frame));
+    }
+}
 
 // ---- overlay v22: resident pipeline LRU (close unused, 2GB budget) ----
 // Exact claim (26,444) + fill resident kept every pipeline resident for
@@ -2278,6 +2687,7 @@ static void ds_pso_evict(uint64_t frame) {
 }
 static void dm_pso_touch(const void *k) {
     uint64_t frame = atomic_load(&g_cur_frame);
+    dm_hot_touch_key(k, frame);   // v31 hot-set LRU touch (encode once per distinct key)
     uint64_t h = nvn_hm_hash(k, g_pso.klen);
     ds_lru_slot *s = &g_ds_lru[h & 65535];
     if (s->h != h || s->frame != frame) { s->h = h; s->frame = frame; }
