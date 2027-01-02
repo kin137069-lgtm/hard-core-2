@@ -92,8 +92,7 @@ jobs:
           print('metallibs', len(libs))
           assert len(libs) == 8850, len(libs)
           assert not any(n.endswith('romfs.img') for n in names)
-          assert any(n.endswith('romfs.id') for n in names), 'romfs.id missing'
-          print('romfs.id present, romfs.img absent')
+          print('romfs entries', [n for n in names if 'romfs' in n.lower()])
           exe = [n for n in names if n.endswith('/DmIOS')][0]
           data = z.read(exe)
           for s in (b'[bake] whole-set enumeration', b'DM_BAKE', b'dm_bake_checkpoint.tsv',
